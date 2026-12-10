@@ -11,21 +11,20 @@ on:
       - main
   workflow_dispatch:
 
-concurrency:
-  group: prisma-migrate-main
-  cancel-in-progress: false
-
 permissions:
   contents: read
 
 jobs:
   migrate:
     if: github.ref == 'refs/heads/main'
+    # Per-ref group lives on this job so a non-main dispatch cannot join or
+    # replace a queued main migration. Checkout uses the triggering commit.
+    concurrency:
+      group: prisma-migrate-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-        with:
-          ref: main
 
       - uses: actions/setup-node@v7
         with:
