@@ -234,4 +234,34 @@ describe("AdminBriefingPanel", () => {
     expect(container.textContent).toContain("Refreshed fault");
     expect(container.textContent).not.toContain("Stale fault");
   });
+
+  it("shows which candidate each briefing describes", async () => {
+    await renderPanel("applicant-a");
+    await settle(
+      pending[0]!,
+      jsonResponse({
+        briefings: [
+          {
+            ...briefing("b-1", "Alpha fault"),
+            candidateId: "candidate-alpha",
+          },
+          {
+            ...briefing("b-2", "Beta fault"),
+            matchId: "match-beta-1",
+            content: {
+              faultLines: [
+                { title: "Beta fault", detail: "Beta fault detail" },
+              ],
+              candidateId: "candidate-from-content",
+            },
+          },
+        ],
+      }),
+    );
+
+    expect(container.textContent).toContain("Candidate candidate-alpha");
+    expect(container.textContent).toContain("Candidate candidate-from-content");
+    expect(container.textContent).toContain("Match match-be");
+    expect(container.textContent).toContain("Generate briefing");
+  });
 });

@@ -2,6 +2,7 @@ import { getAuthUser, isAdminEmail } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { errorResponse, successResponse } from "@/lib/api-response";
 import { getApplicantByEmail } from "@/lib/applicant-helpers";
+import { candidateIdFromContent } from "@/lib/agent/briefing-content";
 
 /**
  * Applicant-facing: list this applicant's own agent briefings.
@@ -41,5 +42,10 @@ export async function GET() {
     },
   });
 
-  return successResponse({ briefings });
+  return successResponse({
+    briefings: briefings.map((briefing) => ({
+      ...briefing,
+      candidateId: candidateIdFromContent(briefing.content),
+    })),
+  });
 }

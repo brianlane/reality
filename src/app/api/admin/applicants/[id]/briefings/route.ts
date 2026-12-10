@@ -1,6 +1,7 @@
 import { getAuthUser, requireAdmin } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { errorResponse, successResponse } from "@/lib/api-response";
+import { candidateIdFromContent } from "@/lib/agent/briefing-content";
 
 type RouteParams = {
   params: Promise<{ id: string }>;
@@ -47,5 +48,10 @@ export async function GET(_request: Request, { params }: RouteParams) {
     },
   });
 
-  return successResponse({ briefings });
+  return successResponse({
+    briefings: briefings.map((briefing) => ({
+      ...briefing,
+      candidateId: candidateIdFromContent(briefing.content),
+    })),
+  });
 }
