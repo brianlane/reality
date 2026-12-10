@@ -1,6 +1,7 @@
 import { after } from "next/server";
 import { NextRequest } from "next/server";
 import { errorResponse, successResponse } from "@/lib/api-response";
+import { scheduleAgentProfileAfterVoiceTranscript } from "@/lib/agent/profile-generator";
 import { logger } from "@/lib/logger";
 import { requireInvitedApplicant } from "@/lib/questionnaire-access";
 import { db } from "@/lib/db";
@@ -283,26 +284,35 @@ export async function POST(request: NextRequest) {
 
     try {
       if (result?.status === "transcribed" && result.transcript) {
-        await db.questionnaireAnswer.updateMany({
-          where: {
-            applicantId: applicationId,
-            questionId,
-            voiceAudioPath: storagePath,
-          },
-          data: {
-            voiceStatus: "transcribed",
-            voiceTranscript: result.transcript,
-            voiceProvider: result.provider ?? null,
-            voiceTranscribedAt: new Date(),
-            voiceErrorCode: null,
-          },
-        });
+        const { count: transcribedRows } =
+          await db.questionnaireAnswer.updateMany({
+            where: {
+              applicantId: applicationId,
+              questionId,
+              voiceAudioPath: storagePath,
+            },
+            data: {
+              voiceStatus: "transcribed",
+              voiceTranscript: result.transcript,
+              voiceProvider: result.provider ?? null,
+              voiceTranscribedAt: new Date(),
+              voiceErrorCode: null,
+            },
+          });
         logger.info("audio-upload-complete: transcription written to DB", {
           applicationId,
           questionId,
           storagePath,
           provider: result.provider ?? null,
+          transcribedRows,
         });
+        // Transcription often finishes after submit, which is the only other
+        // time a profile is generated. Refresh in that same case (submitted,
+        // or a profile already exists). Awaited inside after() so it does not
+        // block the upload response and is not dropped when the handler returns.
+        if (transcribedRows > 0) {
+          await scheduleAgentProfileAfterVoiceTranscript(applicationId);
+        }
       } else if (result?.status === "failed") {
         await db.questionnaireAnswer.updateMany({
           where: {
