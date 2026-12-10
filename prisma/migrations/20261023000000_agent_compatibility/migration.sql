@@ -48,7 +48,7 @@ CREATE TABLE "Briefing" (
     "applicantId" TEXT NOT NULL,
     "matchId" TEXT,
     "audience" "BriefingAudience" NOT NULL,
-    "content" JSONB,
+    "content" JSONB NOT NULL,
     "model" TEXT,
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "deletedAt" TIMESTAMP(3),
@@ -104,3 +104,6 @@ ALTER TABLE "Briefing" ADD CONSTRAINT "Briefing_agentProfileId_fkey" FOREIGN KEY
 
 -- AddForeignKey
 ALTER TABLE "Briefing" ADD CONSTRAINT "Briefing_applicantId_fkey" FOREIGN KEY ("applicantId") REFERENCES "Applicant"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+
+-- AddForeignKey
+ALTER TABLE "Briefing" ADD CONSTRAINT "Briefing_matchId_fkey" FOREIGN KEY ("matchId") REFERENCES "Match"("id") ON DELETE SET NULL ON UPDATE CASCADE;
