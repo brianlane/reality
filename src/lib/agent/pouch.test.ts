@@ -5,6 +5,7 @@ import { buildPouch, PouchError, runPouchExchange } from "./pouch";
 
 vi.mock("@/lib/db", () => ({
   db: {
+    applicant: { findFirst: vi.fn() },
     agentProfile: { findUnique: vi.fn() },
     agentConsent: { findUnique: vi.fn() },
     pouchExchange: { create: vi.fn() },
@@ -15,6 +16,8 @@ vi.mock("@/lib/db", () => ({
 vi.mock("@/lib/logger", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
+
+type ApplicantRow = { id: string; deletedAt: Date | null };
 
 type Profile = {
   version: number;
@@ -27,8 +30,13 @@ type Consent = {
   agentPaused: boolean;
 };
 
+const applicants = new Map<string, ApplicantRow>();
 const profiles = new Map<string, Profile | null>();
 const consents = new Map<string, Consent | null>();
+
+function keepApplicant(id: string, deletedAt: Date | null = null) {
+  applicants.set(id, { id, deletedAt });
+}
 
 const attachment = { summary: "secure", signals: ["warm"] };
 const conflict = { summary: "repairs quickly", signals: ["names the issue"] };
@@ -51,10 +59,21 @@ function standingConsent(
 }
 
 beforeEach(() => {
+  applicants.clear();
   profiles.clear();
   consents.clear();
   vi.clearAllMocks();
 
+  vi.mocked(db.applicant.findFirst).mockImplementation((async (args: {
+    where: { id?: string; deletedAt?: Date | null };
+  }) => {
+    const id = args.where.id;
+    if (!id) return null;
+    const row = applicants.get(id);
+    if (!row) return null;
+    if (args.where.deletedAt === null && row.deletedAt !== null) return null;
+    return row;
+  }) as never);
   vi.mocked(db.agentProfile.findUnique).mockImplementation((async (args: {
     where: { applicantId?: string };
   }) => {
@@ -78,6 +97,7 @@ beforeEach(() => {
 
 describe("buildPouch", () => {
   it("shares only sharable dimensions with an explicit opt-in", async () => {
+    keepApplicant("applicant-a");
     profiles.set("applicant-a", {
       version: 3,
       dimensions: {
@@ -109,6 +129,7 @@ describe("buildPouch", () => {
   });
 
   it("treats a missing consent record and absent keys as not shared", async () => {
+    keepApplicant("applicant-a");
     profiles.set("applicant-a", {
       version: 1,
       dimensions: { attachment, values },
@@ -124,6 +145,7 @@ describe("buildPouch", () => {
   });
 
   it("shares nothing while the agent is paused", async () => {
+    keepApplicant("applicant-a");
     profiles.set("applicant-a", {
       version: 1,
       dimensions: { attachment },
@@ -136,7 +158,55 @@ describe("buildPouch", () => {
     await expect(buildPouch("applicant-a")).resolves.toBeNull();
   });
 
+  it("returns null for a soft-deleted applicant and shares nothing", async () => {
+    keepApplicant("applicant-a", new Date("2026-12-01T00:00:00.000Z"));
+    profiles.set("applicant-a", {
+      version: 1,
+      dimensions: { attachment },
+    });
+    consents.set("applicant-a", standingConsent({ attachment: true }));
+
+    await expect(buildPouch("applicant-a")).resolves.toBeNull();
+  });
+
+  it("drops non-string signals and confidence before they cross the boundary", async () => {
+    keepApplicant("applicant-a");
+    profiles.set("applicant-a", {
+      version: 5,
+      dimensions: {
+        attachment: {
+          summary: "secure",
+          signals: ["warm", { leak: true }, 1, null, "steady"],
+          confidence: { level: "high" },
+        },
+        values: {
+          summary: "direct",
+          signals: "not-an-array",
+          confidence: "high",
+        },
+        conflict: {
+          summary: "repairs",
+          signals: [],
+          confidence: 0.9,
+        },
+      },
+    });
+    consents.set(
+      "applicant-a",
+      standingConsent({ attachment: true, values: true, conflict: true }),
+    );
+
+    const pouch = await buildPouch("applicant-a");
+
+    expect(pouch?.dimensions).toEqual({
+      attachment: { summary: "secure", signals: ["warm", "steady"] },
+      values: { summary: "direct", signals: [], confidence: "high" },
+      conflict: { summary: "repairs", signals: [] },
+    });
+  });
+
   it("rejects an applicant with no profile", async () => {
+    keepApplicant("applicant-a");
     profiles.set("applicant-a", null);
     consents.set("applicant-a", standingConsent({ attachment: true }));
 
@@ -148,6 +218,8 @@ describe("buildPouch", () => {
 
 describe("runPouchExchange", () => {
   function seedPair() {
+    keepApplicant("applicant-a");
+    keepApplicant("applicant-b");
     profiles.set("applicant-a", {
       version: 2,
       dimensions: { attachment, conflict, values },
@@ -202,6 +274,17 @@ describe("runPouchExchange", () => {
       runPouchExchange("applicant-a", "applicant-b"),
     ).rejects.toMatchObject({ code: "REVIEW_REQUIRED" });
     expect(db.pouchExchange.create).not.toHaveBeenCalled();
+  });
+
+  it("refuses the exchange and writes no audit rows when either applicant is soft-deleted", async () => {
+    seedPair();
+    keepApplicant("applicant-b", new Date("2026-12-01T00:00:00.000Z"));
+
+    await expect(
+      runPouchExchange("applicant-a", "applicant-b"),
+    ).rejects.toMatchObject({ code: "APPLICANT_DELETED" });
+    expect(db.pouchExchange.create).not.toHaveBeenCalled();
+    expect(db.$transaction).not.toHaveBeenCalled();
   });
 
   it("refuses the exchange when either agent is paused", async () => {

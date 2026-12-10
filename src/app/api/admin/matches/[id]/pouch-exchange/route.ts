@@ -28,10 +28,26 @@ export async function POST(_request: Request, { params }: RouteParams) {
 
   const match = await db.match.findUnique({
     where: { id, deletedAt: null },
-    select: { id: true, applicantId: true, partnerId: true },
+    select: {
+      id: true,
+      applicantId: true,
+      partnerId: true,
+      applicant: { select: { deletedAt: true } },
+      partner: { select: { deletedAt: true } },
+    },
   });
   if (!match) {
     return errorResponse("NOT_FOUND", "Match not found", 404);
+  }
+  if (!match.applicant || !match.partner) {
+    return errorResponse("NOT_FOUND", "Applicant not found", 404);
+  }
+  if (match.applicant.deletedAt !== null || match.partner.deletedAt !== null) {
+    return errorResponse(
+      "APPLICANT_DELETED",
+      "Exchange refused: one applicant has been deleted",
+      409,
+    );
   }
 
   try {
@@ -43,7 +59,11 @@ export async function POST(_request: Request, { params }: RouteParams) {
   } catch (err) {
     if (err instanceof PouchError) {
       const status =
-        err.code === "PAUSED" || err.code === "REVIEW_REQUIRED" ? 403 : 422;
+        err.code === "APPLICANT_DELETED"
+          ? 409
+          : err.code === "PAUSED" || err.code === "REVIEW_REQUIRED"
+            ? 403
+            : 422;
       return errorResponse(err.code, err.message, status);
     }
     const message = err instanceof Error ? err.message : String(err);
