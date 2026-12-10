@@ -57,7 +57,7 @@
   "dependencies": {
     "@clerk/nextjs": "^7.9.20",
     "@floating-ui/dom": "^1.7.6",
-    "@prisma/adapter-pg": "^7.5.0",
+    "@prisma/adapter-pg": "^7.10.1",
     "@prisma/client": "^7.10.1",
     "@sentry/nextjs": "^10.76.2",
     "@supabase/ssr": "^0.9.0",
@@ -81,7 +81,7 @@
     "@tailwindcss/postcss": "^4",
     "@types/html-minifier-terser": "^7.0.2",
     "@types/node": "^25",
-    "@types/pg": "8.11.11",
+    "@types/pg": "8.23.1",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "@types/sanitize-html": "^2.16.0",

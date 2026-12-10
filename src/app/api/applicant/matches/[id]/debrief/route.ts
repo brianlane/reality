@@ -1,35 +1,61 @@
-import { Prisma } from "@prisma/client";
+import type { Prisma } from "@prisma/client";
 import { getAuthUser, isAdminEmail } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { errorResponse, successResponse } from "@/lib/api-response";
 import { getApplicantByEmail } from "@/lib/applicant-helpers";
+import {
+  mergeDebriefFollowUp,
+  resolveSavedDebrief,
+  type DebriefPatch,
+  type DebriefSide,
+} from "@/lib/debrief";
 
 type RouteContext = {
   params: Promise<{ id: string }>;
 };
 
-/**
- * Applicant post-date debrief. Captures structured feedback into
- * MatchAnalytics (side-aware) and merges a copy into the match's
- * day30FollowUp JSON. This is the structured capture layer; the
- * conversational agent-led debrief is a later PR.
- */
-export async function POST(request: Request, { params }: RouteContext) {
-  const { id } = await params;
+type DebriefBody = {
+  rating?: number;
+  feedback?: string;
+  dateHappened?: boolean;
+  wouldSeeAgain?: boolean;
+};
+
+type MatchWithAnalytics = Prisma.MatchGetPayload<{
+  include: { analytics: true };
+}>;
+
+type LoadedMatch =
+  | { ok: false; response: Response }
+  | { ok: true; match: MatchWithAnalytics; side: DebriefSide };
+
+async function loadApplicantMatch(id: string): Promise<LoadedMatch> {
   const auth = await getAuthUser();
   if (!auth) {
-    return errorResponse("UNAUTHORIZED", "User not authenticated", 401);
+    return {
+      ok: false,
+      response: errorResponse("UNAUTHORIZED", "User not authenticated", 401),
+    };
   }
   if (isAdminEmail(auth.email)) {
-    return errorResponse("FORBIDDEN", "Applicant access required", 403);
+    return {
+      ok: false,
+      response: errorResponse("FORBIDDEN", "Applicant access required", 403),
+    };
   }
   if (!auth.email) {
-    return errorResponse("UNAUTHORIZED", "Email not available", 401);
+    return {
+      ok: false,
+      response: errorResponse("UNAUTHORIZED", "Email not available", 401),
+    };
   }
 
   const applicant = await getApplicantByEmail(auth.email);
   if (!applicant) {
-    return errorResponse("UNAUTHORIZED", "Applicant not found", 401);
+    return {
+      ok: false,
+      response: errorResponse("UNAUTHORIZED", "Applicant not found", 401),
+    };
   }
 
   const match = await db.match.findFirst({
@@ -42,7 +68,126 @@ export async function POST(request: Request, { params }: RouteContext) {
     include: { analytics: true },
   });
   if (!match) {
-    return errorResponse("NOT_FOUND", "Match not found", 404);
+    return {
+      ok: false,
+      response: errorResponse("NOT_FOUND", "Match not found", 404),
+    };
+  }
+
+  const side: DebriefSide =
+    match.applicantId === applicant.id ? "applicant" : "partner";
+
+  return { ok: true, match, side };
+}
+
+function parseDebriefBody(
+  body: unknown,
+): { ok: true; patch: DebriefPatch } | { ok: false; response: Response } {
+  const { rating, feedback, dateHappened, wouldSeeAgain } = (body ??
+    {}) as DebriefBody;
+
+  if (
+    rating !== undefined &&
+    (!Number.isInteger(rating) || rating < 1 || rating > 5)
+  ) {
+    return {
+      ok: false,
+      response: errorResponse(
+        "INVALID_BODY",
+        "rating must be an integer 1-5",
+        400,
+      ),
+    };
+  }
+  if (feedback !== undefined && typeof feedback !== "string") {
+    return {
+      ok: false,
+      response: errorResponse("INVALID_BODY", "feedback must be a string", 400),
+    };
+  }
+  if (dateHappened !== undefined && typeof dateHappened !== "boolean") {
+    return {
+      ok: false,
+      response: errorResponse(
+        "INVALID_BODY",
+        "dateHappened must be a boolean",
+        400,
+      ),
+    };
+  }
+  if (wouldSeeAgain !== undefined && typeof wouldSeeAgain !== "boolean") {
+    return {
+      ok: false,
+      response: errorResponse(
+        "INVALID_BODY",
+        "wouldSeeAgain must be a boolean",
+        400,
+      ),
+    };
+  }
+  if (
+    rating === undefined &&
+    feedback === undefined &&
+    dateHappened === undefined &&
+    wouldSeeAgain === undefined
+  ) {
+    return {
+      ok: false,
+      response: errorResponse("INVALID_BODY", "Nothing to save", 400),
+    };
+  }
+
+  return {
+    ok: true,
+    patch: { rating, feedback, dateHappened, wouldSeeAgain },
+  };
+}
+
+/**
+ * The caller's saved post-date debrief, if any. Only this side is returned.
+ */
+export async function GET(
+  _request: Request,
+  { params }: RouteContext,
+): Promise<Response> {
+  const { id } = await params;
+  const loaded = await loadApplicantMatch(id);
+  if (!loaded.ok) {
+    return loaded.response;
+  }
+
+  const { match, side } = loaded;
+  const debrief = resolveSavedDebrief({
+    day30FollowUp: match.day30FollowUp,
+    side,
+    analytics: match.analytics
+      ? {
+          applicantRating: match.analytics.applicantRating,
+          applicantFeedback: match.analytics.applicantFeedback,
+          partnerRating: match.analytics.partnerRating,
+          partnerFeedback: match.analytics.partnerFeedback,
+          dateCompleted: match.analytics.dateCompleted,
+        }
+      : null,
+  });
+
+  return successResponse({ debrief });
+}
+
+/**
+ * Applicant post-date debrief. Captures structured feedback into
+ * MatchAnalytics (side-aware) and merges a copy into the match's
+ * day30FollowUp JSON. Omitted fields keep their previously saved values.
+ * The conversational agent-led debrief is a later PR.
+ */
+export async function POST(
+  request: Request,
+  { params }: RouteContext,
+): Promise<Response> {
+  const { id } = await params;
+  const loaded = await loadApplicantMatch(id);
+  if (!loaded.ok) {
+    return loaded.response;
   }
 
   let body: unknown;
@@ -52,43 +197,14 @@ export async function POST(request: Request, { params }: RouteContext) {
     return errorResponse("INVALID_JSON", "Request body must be JSON", 400);
   }
 
-  const { rating, feedback, dateHappened, wouldSeeAgain } = (body ?? {}) as {
-    rating?: number;
-    feedback?: string;
-    dateHappened?: boolean;
-    wouldSeeAgain?: boolean;
-  };
-
-  if (
-    rating !== undefined &&
-    (!Number.isInteger(rating) || rating < 1 || rating > 5)
-  ) {
-    return errorResponse("INVALID_BODY", "rating must be an integer 1-5", 400);
-  }
-  if (feedback !== undefined && typeof feedback !== "string") {
-    return errorResponse("INVALID_BODY", "feedback must be a string", 400);
-  }
-  if (dateHappened !== undefined && typeof dateHappened !== "boolean") {
-    return errorResponse("INVALID_BODY", "dateHappened must be a boolean", 400);
-  }
-  if (wouldSeeAgain !== undefined && typeof wouldSeeAgain !== "boolean") {
-    return errorResponse(
-      "INVALID_BODY",
-      "wouldSeeAgain must be a boolean",
-      400,
-    );
-  }
-  if (
-    rating === undefined &&
-    feedback === undefined &&
-    dateHappened === undefined &&
-    wouldSeeAgain === undefined
-  ) {
-    return errorResponse("INVALID_BODY", "Nothing to save", 400);
+  const parsed = parseDebriefBody(body);
+  if (!parsed.ok) {
+    return parsed.response;
   }
 
-  const isApplicantSide = match.applicantId === applicant.id;
-  const side = isApplicantSide ? "applicant" : "partner";
+  const { match, side } = loaded;
+  const { rating, feedback, dateHappened } = parsed.patch;
+  const isApplicantSide = side === "applicant";
 
   const analyticsData: {
     applicantRating?: number;
@@ -119,19 +235,16 @@ export async function POST(request: Request, { params }: RouteContext) {
     });
   }
 
-  // Merge a copy into the longitudinal follow-up JSON.
-  const existing = (match.day30FollowUp ?? {}) as Prisma.JsonObject;
-  const debriefs = (existing.debriefs as Prisma.JsonObject | undefined) ?? {};
-  debriefs[side] = {
-    rating: rating ?? null,
-    feedback: feedback ?? null,
-    dateHappened: dateHappened ?? null,
-    wouldSeeAgain: wouldSeeAgain ?? null,
-    submittedAt: new Date().toISOString(),
-  };
+  const submittedAt = new Date().toISOString();
+  const day30FollowUp = mergeDebriefFollowUp(
+    match.day30FollowUp,
+    side,
+    parsed.patch,
+    submittedAt,
+  );
   await db.match.update({
     where: { id: match.id },
-    data: { day30FollowUp: { ...existing, debriefs } },
+    data: { day30FollowUp: day30FollowUp as Prisma.InputJsonValue },
   });
 
   return successResponse({ ok: true });

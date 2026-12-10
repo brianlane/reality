@@ -1,9 +1,14 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import {
+  EMPTY_DEBRIEF_FORM,
+  formValuesFromSavedDebrief,
+  type SavedDebrief,
+} from "@/lib/debrief";
 
 const POST_DATE_OUTCOMES = new Set([
   "FIRST_DATE_COMPLETED",
@@ -18,9 +23,8 @@ const POST_DATE_OUTCOMES = new Set([
 
 /**
  * Structured post-date debrief form. Shown on the match detail page once a
- * first date has happened. Captures rating + feedback into MatchAnalytics
- * and the day-30 follow-up. The conversational agent-led debrief arrives in
- * a later PR; this is the structured capture layer.
+ * first date has happened. Loads any saved debrief for this match and
+ * pre-fills the fields so a later submit does not replace them with defaults.
  */
 export function AgentDebriefForm({
   matchId,
@@ -29,13 +33,68 @@ export function AgentDebriefForm({
   matchId: string;
   outcome: string;
 }) {
-  const [rating, setRating] = useState<number>(5);
-  const [feedback, setFeedback] = useState("");
-  const [dateHappened, setDateHappened] = useState(true);
-  const [wouldSeeAgain, setWouldSeeAgain] = useState(false);
+  const [rating, setRating] = useState(EMPTY_DEBRIEF_FORM.rating);
+  const [feedback, setFeedback] = useState(EMPTY_DEBRIEF_FORM.feedback);
+  const [dateHappened, setDateHappened] = useState(
+    EMPTY_DEBRIEF_FORM.dateHappened,
+  );
+  const [wouldSeeAgain, setWouldSeeAgain] = useState(
+    EMPTY_DEBRIEF_FORM.wouldSeeAgain,
+  );
+  const [loadingSaved, setLoadingSaved] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [hasSaved, setHasSaved] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!POST_DATE_OUTCOMES.has(outcome)) {
+      setLoadingSaved(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setLoadingSaved(true);
+    setLoadError(null);
+
+    fetch(`/api/applicant/matches/${matchId}/debrief`, {
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          const data = await res.json().catch(() => null);
+          throw new Error(
+            data?.error?.message ?? "Couldn't load your saved debrief",
+          );
+        }
+        return res.json() as Promise<{ debrief?: SavedDebrief | null }>;
+      })
+      .then((json) => {
+        if (controller.signal.aborted) return;
+        const saved = json?.debrief ?? null;
+        const values = formValuesFromSavedDebrief(saved);
+        setRating(values.rating);
+        setFeedback(values.feedback);
+        setDateHappened(values.dateHappened);
+        setWouldSeeAgain(values.wouldSeeAgain);
+        setHasSaved(saved !== null);
+        setLoadingSaved(false);
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        if (err instanceof Error && err.name === "AbortError") return;
+        setLoadError(
+          err instanceof Error
+            ? err.message
+            : "Couldn't load your saved debrief",
+        );
+        setLoadingSaved(false);
+      });
+
+    return () => controller.abort();
+  }, [matchId, outcome, loadAttempt]);
 
   if (!POST_DATE_OUTCOMES.has(outcome)) {
     return null;
@@ -51,7 +110,7 @@ export function AgentDebriefForm({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           rating,
-          feedback: feedback.trim() || undefined,
+          feedback: feedback.trim(),
           dateHappened,
           wouldSeeAgain,
         }),
@@ -61,11 +120,35 @@ export function AgentDebriefForm({
         throw new Error(data?.error?.message ?? "Failed to submit debrief");
       }
       setSubmitted(true);
+      setHasSaved(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to submit debrief");
     } finally {
       setSubmitting(false);
     }
+  }
+
+  if (loadingSaved) {
+    return (
+      <Card>
+        <p className="text-sm text-navy-soft">Loading your debrief…</p>
+      </Card>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <Card>
+        <p className="text-sm text-red-600">{loadError}</p>
+        <Button
+          type="button"
+          className="mt-3"
+          onClick={() => setLoadAttempt((attempt) => attempt + 1)}
+        >
+          Try again
+        </Button>
+      </Card>
+    );
   }
 
   if (submitted) {
@@ -83,8 +166,9 @@ export function AgentDebriefForm({
     <Card>
       <h2 className="text-lg font-semibold text-navy">How did the date go?</h2>
       <p className="mt-1 text-sm text-navy-soft">
-        Your debrief feeds your agent&apos;s understanding of your chemistry —
-        and stays private to you.
+        {hasSaved
+          ? "Your saved debrief is filled in below. Update anything that changed — it stays private to you."
+          : "Your debrief feeds your agent's understanding of your chemistry — and stays private to you."}
       </p>
 
       <form onSubmit={submit} className="mt-4 space-y-4">
@@ -154,7 +238,11 @@ export function AgentDebriefForm({
         {error && <p className="text-sm text-red-600">{error}</p>}
 
         <Button type="submit" disabled={submitting}>
-          {submitting ? "Submitting…" : "Submit debrief"}
+          {submitting
+            ? "Submitting…"
+            : hasSaved
+              ? "Update debrief"
+              : "Submit debrief"}
         </Button>
       </form>
     </Card>
