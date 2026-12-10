@@ -2,8 +2,13 @@ import { generateObject } from "ai";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { logger } from "@/lib/logger";
-import { calculateWeightedCompatibility } from "@/lib/matching/weighted-compatibility";
+import {
+  calculateWeightedCompatibility,
+  type ScoringResult,
+} from "@/lib/matching/weighted-compatibility";
 import { agentModel, isAgentConfigured, AGENT_MODEL_ID } from "./gemini";
+import { buildPouch, PouchError, type Pouch } from "./pouch";
+import { rankWeakSpots, resolveDealbreakerPrompts } from "./briefing-content";
 
 const briefingContentSchema = z.object({
   guidance: z
@@ -40,11 +45,15 @@ const briefingContentSchema = z.object({
 
 export type BriefingContent = z.infer<typeof briefingContentSchema>;
 
+export type BriefingAudience = "CURATOR" | "APPLICANT";
+
 const SYSTEM_PROMPT = `You are the briefing engine for a curated matchmaking service. Given two applicants' agent profiles (structured Tier 1 summaries) and their compatibility engine output, write a briefing.
 
 Rules:
 - Diagnose, don't decide. Name where the pairing will be tested and which conversations matter early. Never predict success or failure.
-- Ground every fault line in a real difference between the two profiles or a low subscore — never invent tension.
+- Ground every fault line in a real difference between the two profiles or a low similarity — never invent tension.
+- similarity is compatibility from 0 (no match) to 1 (full match). effectiveWeight is how much that question matters after importance modulation. Rank fault lines by low similarity, not by similarity times weight.
+- Dealbreaker lines name the question that fired. Treat a violated dealbreaker as a real constraint on the pairing.
 - Threads must be specific to this pair, not generic date advice.
 - Warm, direct tone. No clinical language, no therapy-speak.
 - Output valid JSON matching the schema exactly. No extra text.`;
@@ -53,57 +62,305 @@ type GenerateBriefingInput = {
   applicantId: string;
   candidateId: string;
   matchId?: string;
-  audience: "CURATOR" | "APPLICANT";
+  audience: BriefingAudience;
 };
+
+export class BriefingError extends Error {
+  readonly code: string;
+  readonly status: number;
+
+  constructor(code: string, message: string, status: number) {
+    super(message);
+    this.name = "BriefingError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+const SYSTEM_NOT_CONFIGURED =
+  "Gemini API key not configured (GOOGLE_GENERATIVE_AI_API_KEY)";
+
+/**
+ * Applicant-facing briefings are shown to the other person, so the
+ * candidate's Tier 1 profile is included only with recorded consent.
+ *
+ * Standing consent is an active AgentConsent row: not paused, not
+ * soft-deleted, and at least one sharable dimension explicitly enabled
+ * (buildPouch drops everything else). Review-before-sharing is not
+ * standing consent — it requires a PouchExchange from the candidate to
+ * this applicant with consentedAt set. A prior exchange whose dimensions
+ * are no longer enabled is treated as revoked.
+ */
+async function loadShareableCandidatePouch(
+  applicantId: string,
+  candidateId: string,
+): Promise<Pouch> {
+  const [candidate, consent] = await Promise.all([
+    db.applicant.findFirst({
+      where: { id: candidateId, deletedAt: null },
+      select: { id: true },
+    }),
+    db.agentConsent.findUnique({ where: { applicantId: candidateId } }),
+  ]);
+
+  if (!candidate) {
+    throw new BriefingError(
+      "CANDIDATE_DELETED",
+      "Candidate is unavailable and cannot be included in an applicant-facing briefing",
+      409,
+    );
+  }
+
+  if (!consent) {
+    throw new BriefingError(
+      "CONSENT_REQUIRED",
+      "Candidate has not recorded consent to share a Tier 1 profile",
+      403,
+    );
+  }
+
+  if (consent.deletedAt) {
+    throw new BriefingError(
+      "CONSENT_REVOKED",
+      "Candidate consent to share a Tier 1 profile has been revoked",
+      409,
+    );
+  }
+
+  if (consent.agentPaused) {
+    throw new BriefingError(
+      "CONSENT_REVOKED",
+      "Candidate has paused their agent and is not sharing a Tier 1 profile",
+      409,
+    );
+  }
+
+  let recordedDimensions: string[] | null = null;
+  if (consent.pouchReviewMode) {
+    const exchange = await db.pouchExchange.findFirst({
+      where: {
+        fromApplicantId: candidateId,
+        toApplicantId: applicantId,
+        consentedAt: { not: null },
+      },
+      orderBy: { createdAt: "desc" },
+      select: { dimensionsShared: true },
+    });
+    if (!exchange) {
+      throw new BriefingError(
+        "CONSENT_REQUIRED",
+        "Candidate requires review before sharing and has no recorded consent for this applicant",
+        403,
+      );
+    }
+    recordedDimensions = exchange.dimensionsShared;
+  }
+
+  let pouch: Pouch | null;
+  try {
+    pouch = await buildPouch(candidateId);
+  } catch (error) {
+    if (error instanceof PouchError && error.code === "NO_DIMENSIONS") {
+      const priorExchange = await db.pouchExchange.findFirst({
+        where: {
+          fromApplicantId: candidateId,
+          toApplicantId: applicantId,
+        },
+        select: { id: true },
+      });
+      if (priorExchange) {
+        throw new BriefingError(
+          "CONSENT_REVOKED",
+          "Candidate revoked consent to share Tier 1 dimensions",
+          409,
+        );
+      }
+      throw new BriefingError(
+        "CONSENT_REQUIRED",
+        "Candidate has not consented to share any Tier 1 dimensions",
+        403,
+      );
+    }
+    if (error instanceof PouchError && error.code === "NO_PROFILE") {
+      throw new BriefingError("NO_PROFILE", error.message, 409);
+    }
+    throw error;
+  }
+
+  if (!pouch) {
+    throw new BriefingError(
+      "CONSENT_REVOKED",
+      "Candidate is not sharing a Tier 1 profile",
+      409,
+    );
+  }
+
+  if (recordedDimensions) {
+    const allowed = new Set(recordedDimensions);
+    const dimensions: Pouch["dimensions"] = {};
+    for (const [key, value] of Object.entries(pouch.dimensions)) {
+      if (allowed.has(key)) dimensions[key] = value;
+    }
+    if (Object.keys(dimensions).length === 0) {
+      throw new BriefingError(
+        "CONSENT_REVOKED",
+        "Candidate's recorded consent does not cover any dimensions they currently share",
+        409,
+      );
+    }
+    return { ...pouch, dimensions };
+  }
+
+  return pouch;
+}
+
+async function promptsForDealbreakers(
+  scoring: ScoringResult,
+): Promise<Map<string, string>> {
+  const prompts = new Map<string, string>();
+  const violated = scoring.dealbreakersViolated;
+  if (violated.length === 0) return prompts;
+
+  const questions = await db.questionnaireQuestion.findMany({
+    where: { id: { in: violated } },
+    select: { id: true, prompt: true },
+  });
+  for (const question of questions) {
+    const prompt = question.prompt.trim();
+    if (prompt) prompts.set(question.id, prompt);
+  }
+
+  for (const id of violated) {
+    if (prompts.has(id)) continue;
+    const fromBreakdown = scoring.breakdown
+      .find((row) => row.questionId === id)
+      ?.prompt.trim();
+    if (fromBreakdown) prompts.set(id, fromBreakdown);
+  }
+
+  return prompts;
+}
+
+function pairMatchWhere(applicantId: string, candidateId: string) {
+  return {
+    deletedAt: null,
+    OR: [
+      { applicantId, partnerId: candidateId },
+      { applicantId: candidateId, partnerId: applicantId },
+    ],
+  };
+}
+
+/**
+ * Persist matchId only when it belongs to this pair. A provided id that
+ * points at a different pair is ignored, and the latest live match for
+ * the pair is used when one exists.
+ */
+async function resolvePairMatchId(
+  applicantId: string,
+  candidateId: string,
+  matchId: string | undefined,
+): Promise<string | null> {
+  const pair = pairMatchWhere(applicantId, candidateId);
+
+  if (matchId) {
+    const provided = await db.match.findFirst({
+      where: { id: matchId, ...pair },
+      select: { id: true },
+    });
+    if (provided) return provided.id;
+  }
+
+  const resolved = await db.match.findFirst({
+    where: pair,
+    orderBy: { createdAt: "desc" },
+    select: { id: true },
+  });
+  return resolved?.id ?? null;
+}
+
+function formatDealbreakers(labels: string[]): string {
+  if (labels.length === 0) return "No dealbreakers violated.";
+  return `Dealbreakers violated:\n${labels.map((label) => `- ${label}`).join("\n")}`;
+}
 
 /**
  * Generate a compatibility briefing for a pair. Consumes the weighted
  * compatibility engine output (score, dealbreakers, per-question
  * breakdown) and narrates it into fault lines + conversation threads.
- * Saves a Briefing row and returns it. Throws on failure — callers decide
- * how to handle (the admin endpoint surfaces the error).
+ * Saves a Briefing row and returns it.
+ *
+ * Applicant-facing generation refuses unless the candidate has recorded
+ * consent to share Tier 1, and the prompt then receives only the
+ * consent-filtered pouch. Curator briefings may include the full profile.
  */
 export async function generateBriefing(input: GenerateBriefingInput) {
   const { applicantId, candidateId, matchId, audience } = input;
 
   if (!isAgentConfigured()) {
-    throw new Error(
-      "Gemini API key not configured (GOOGLE_GENERATIVE_AI_API_KEY)",
+    throw new BriefingError("AGENT_NOT_CONFIGURED", SYSTEM_NOT_CONFIGURED, 503);
+  }
+
+  const profileA = await db.agentProfile.findUnique({
+    where: { applicantId },
+  });
+  if (!profileA) {
+    throw new BriefingError(
+      "NO_PROFILE",
+      `No agent profile for applicant ${applicantId}`,
+      409,
     );
   }
 
-  const [profileA, profileB, scoring] = await Promise.all([
-    db.agentProfile.findUnique({ where: { applicantId } }),
-    db.agentProfile.findUnique({ where: { applicantId: candidateId } }),
-    calculateWeightedCompatibility(applicantId, candidateId),
-  ]);
-
-  if (!profileA) {
-    throw new Error(`No agent profile for applicant ${applicantId}`);
+  let candidateDimensions: unknown = null;
+  let candidateMissing = false;
+  if (audience === "APPLICANT") {
+    const pouch = await loadShareableCandidatePouch(applicantId, candidateId);
+    candidateDimensions = pouch.dimensions;
+  } else {
+    const profileB = await db.agentProfile.findUnique({
+      where: { applicantId: candidateId },
+    });
+    if (profileB?.dimensions) {
+      candidateDimensions = profileB.dimensions;
+    } else {
+      candidateMissing = true;
+    }
   }
 
-  // Weakest dimensions by subscore — the most diagnostic signal.
-  const weakSpots = [...scoring.breakdown]
-    .sort((a, b) => a.weightedScore - b.weightedScore)
-    .slice(0, 6)
-    .map((b) => ({
-      question: b.prompt,
-      score: Math.round(b.weightedScore * 100) / 100,
-      weight: b.weight,
-    }));
+  const scoring = await calculateWeightedCompatibility(
+    applicantId,
+    candidateId,
+  );
+  const weakSpots = rankWeakSpots(scoring.breakdown);
+  const dealbreakerLabels = resolveDealbreakerPrompts(
+    scoring.dealbreakersViolated,
+    await promptsForDealbreakers(scoring),
+  );
+
+  const candidateSection = candidateMissing
+    ? "Applicant B has no agent profile yet — brief on Applicant A alone, noting the gap."
+    : audience === "APPLICANT"
+      ? `Applicant B profile (consent-filtered Tier 1 pouch):\n${JSON.stringify(candidateDimensions ?? {}, null, 1)}`
+      : `Applicant B profile (Tier 1 dimensions):\n${JSON.stringify(candidateDimensions ?? {}, null, 1)}`;
 
   const prompt = [
     `Applicant A profile (Tier 1 dimensions):`,
     JSON.stringify(profileA.dimensions ?? {}, null, 1),
-    candidateId && profileB
-      ? `\nApplicant B profile (Tier 1 dimensions):\n${JSON.stringify(profileB.dimensions ?? {}, null, 1)}`
-      : `\nApplicant B has no agent profile yet — brief on Applicant A alone, noting the gap.`,
-    `\nCompatibility engine: score ${Math.round(scoring.score)}/100 across ${scoring.questionsScored} questions.`,
-    scoring.dealbreakersViolated.length > 0
-      ? `Dealbreakers violated: ${scoring.dealbreakersViolated.join(", ")}`
-      : `No dealbreakers violated.`,
-    `\nWeakest dimensions:\n${JSON.stringify(weakSpots, null, 1)}`,
-    `\nAudience: ${audience}. ${audience === "CURATOR" ? "Write for a professional matchmaker: candid, specific, decision-useful." : "Write for the applicant: warm, encouraging, never clinical. Do not mention scores or percentages."}`,
+    "",
+    candidateSection,
+    "",
+    `Compatibility engine: score ${Math.round(scoring.score)}/100 across ${scoring.questionsScored} questions.`,
+    formatDealbreakers(dealbreakerLabels),
+    "",
+    "Weakest dimensions (lowest similarity first; similarity and effectiveWeight are separate):",
+    JSON.stringify(weakSpots, null, 1),
+    "",
+    `Audience: ${audience}. ${
+      audience === "CURATOR"
+        ? "Write for a professional matchmaker: candid, specific, decision-useful."
+        : "Write for the applicant: warm, encouraging, never clinical. Do not mention scores or percentages."
+    }`,
   ].join("\n");
 
   const { object: content } = await generateObject({
@@ -113,14 +370,21 @@ export async function generateBriefing(input: GenerateBriefingInput) {
     prompt,
   });
 
+  const resolvedMatchId = await resolvePairMatchId(
+    applicantId,
+    candidateId,
+    matchId,
+  );
+
   const briefing = await db.briefing.create({
     data: {
       applicantId,
       agentProfileId: profileA.id,
-      matchId: matchId ?? null,
+      matchId: resolvedMatchId,
       audience,
       content: {
         ...content,
+        candidateId,
         ...(audience === "CURATOR"
           ? { compatibilityScore: Math.round(scoring.score) }
           : {}),
@@ -132,6 +396,7 @@ export async function generateBriefing(input: GenerateBriefingInput) {
   logger.info("Briefing generated", {
     applicantId,
     candidateId,
+    matchId: resolvedMatchId,
     audience,
     briefingId: briefing.id,
     model: AGENT_MODEL_ID,

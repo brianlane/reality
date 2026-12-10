@@ -3,6 +3,7 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import { candidateIdFromContent } from "@/lib/agent/briefing-content";
 import { getAuthHeaders } from "@/lib/supabase/auth-headers";
 
 type BriefingContent = {
@@ -15,11 +16,19 @@ type Briefing = {
   id: string;
   audience: "CURATOR" | "APPLICANT";
   content: unknown;
+  candidateId?: string | null;
   matchId: string | null;
   model: string | null;
   createdAt: string;
   agentProfile: { id: string; version: number; depth: string } | null;
 };
+
+function describedCandidate(briefing: Briefing): string | null {
+  if (typeof briefing.candidateId === "string" && briefing.candidateId) {
+    return briefing.candidateId;
+  }
+  return candidateIdFromContent(briefing.content);
+}
 
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
@@ -79,10 +88,8 @@ function renderContent(content: unknown) {
 }
 
 /**
- * Curator-facing panel on the application detail page. Lists the agent
- * briefings generated for this applicant. Generation itself is a later PR;
- * until then this panel shows an empty state so curators know the feature
- * is coming.
+ * Curator-facing panel on the application detail page. Lists agent
+ * briefings for this applicant and can generate one against a candidate.
  */
 export default function AdminBriefingPanel({
   applicantId,
@@ -91,9 +98,14 @@ export default function AdminBriefingPanel({
 }) {
   const [briefings, setBriefings] = useState<Briefing[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [candidateId, setCandidateId] = useState("");
+  const [audience, setAudience] = useState<"CURATOR" | "APPLICANT">("CURATOR");
+  const [generating, setGenerating] = useState(false);
+  const [generateError, setGenerateError] = useState<string | null>(null);
   const [activeApplicantId, setActiveApplicantId] = useState(applicantId);
   const requestSeq = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const generateSeq = useRef(0);
 
   // Clear during render so the first paint for a new applicant never shows
   // the previous applicant's briefings or error.
@@ -101,6 +113,10 @@ export default function AdminBriefingPanel({
     setActiveApplicantId(applicantId);
     setBriefings(null);
     setError(null);
+    setGenerateError(null);
+    setGenerating(false);
+    setCandidateId("");
+    generateSeq.current += 1;
   }
 
   const run = useCallback(
@@ -150,6 +166,45 @@ export default function AdminBriefingPanel({
     };
   }, [applicantId, start]);
 
+  async function generate() {
+    const trimmed = candidateId.trim();
+    if (!trimmed || generating) return;
+    const id = applicantId;
+    const seq = ++generateSeq.current;
+    setGenerating(true);
+    setGenerateError(null);
+    const controller = new AbortController();
+    try {
+      const headers = await getAuthHeaders();
+      if (!headers || seq !== generateSeq.current) return;
+      const res = await fetch(
+        `/api/admin/applicants/${id}/briefings/generate`,
+        {
+          method: "POST",
+          headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify({ candidateId: trimmed, audience }),
+          signal: controller.signal,
+        },
+      );
+      if (seq !== generateSeq.current) return;
+      if (!res.ok) {
+        const json = (await res.json().catch(() => null)) as {
+          error?: { message?: string };
+        } | null;
+        throw new Error(json?.error?.message ?? "Failed to generate briefing");
+      }
+      setCandidateId("");
+      start(id);
+    } catch (e) {
+      if (seq !== generateSeq.current || isAbortError(e)) return;
+      setGenerateError(
+        e instanceof Error ? e.message : "Failed to generate briefing",
+      );
+    } finally {
+      if (seq === generateSeq.current) setGenerating(false);
+    }
+  }
+
   return (
     <Card>
       <div className="flex items-center justify-between">
@@ -166,33 +221,82 @@ export default function AdminBriefingPanel({
 
       <div className="mt-4">
         {error && <p className="text-sm text-red-600">{error}</p>}
+
+        <div className="mb-4 flex flex-wrap items-end gap-2 rounded-md bg-slate-50 p-3">
+          <div>
+            <label
+              htmlFor="briefing-candidate"
+              className="text-xs font-medium text-navy-soft"
+            >
+              Candidate applicant ID
+            </label>
+            <input
+              id="briefing-candidate"
+              value={candidateId}
+              onChange={(e) => setCandidateId(e.target.value)}
+              placeholder="applicant id"
+              className="mt-1 block w-64 rounded-md border border-stone-300 px-3 py-2 text-sm"
+            />
+          </div>
+          <div>
+            <label
+              htmlFor="briefing-audience"
+              className="text-xs font-medium text-navy-soft"
+            >
+              Audience
+            </label>
+            <select
+              id="briefing-audience"
+              value={audience}
+              onChange={(e) =>
+                setAudience(e.target.value as "CURATOR" | "APPLICANT")
+              }
+              className="mt-1 block rounded-md border border-stone-300 px-3 py-2 text-sm"
+            >
+              <option value="CURATOR">Curator</option>
+              <option value="APPLICANT">Applicant</option>
+            </select>
+          </div>
+          <Button
+            variant="outline"
+            disabled={generating || !candidateId.trim()}
+            onClick={() => void generate()}
+          >
+            {generating ? "Generating…" : "Generate briefing"}
+          </Button>
+        </div>
+        {generateError && (
+          <p className="mb-4 text-sm text-red-600">{generateError}</p>
+        )}
+
         {!error && briefings === null && (
           <p className="text-sm text-navy-soft">Loading…</p>
         )}
         {!error && briefings !== null && briefings.length === 0 && (
-          <p className="text-sm text-navy-soft">
-            No briefings yet. Briefings are generated once the agent pipeline is
-            live.
-          </p>
+          <p className="text-sm text-navy-soft">No briefings yet.</p>
         )}
         {!error &&
           briefings !== null &&
-          briefings.map((b) => (
-            <div key={b.id} className="border-t py-4 first:border-t-0">
-              <div className="flex flex-wrap items-center gap-2 text-xs text-navy-soft">
-                <span className="font-medium text-navy">{b.audience}</span>
-                {b.matchId && <span>Match {b.matchId.slice(0, 8)}</span>}
-                {b.agentProfile && (
-                  <span>
-                    Profile v{b.agentProfile.version} · {b.agentProfile.depth}
-                  </span>
-                )}
-                {b.model && <span>{b.model}</span>}
-                <span>{new Date(b.createdAt).toLocaleString()}</span>
+          briefings.map((b) => {
+            const described = describedCandidate(b);
+            return (
+              <div key={b.id} className="border-t py-4 first:border-t-0">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-navy-soft">
+                  <span className="font-medium text-navy">{b.audience}</span>
+                  {described && <span>Candidate {described}</span>}
+                  {b.matchId && <span>Match {b.matchId.slice(0, 8)}</span>}
+                  {b.agentProfile && (
+                    <span>
+                      Profile v{b.agentProfile.version} · {b.agentProfile.depth}
+                    </span>
+                  )}
+                  {b.model && <span>{b.model}</span>}
+                  <span>{new Date(b.createdAt).toLocaleString()}</span>
+                </div>
+                <div className="mt-2">{renderContent(b.content)}</div>
               </div>
-              <div className="mt-2">{renderContent(b.content)}</div>
-            </div>
-          ))}
+            );
+          })}
       </div>
     </Card>
   );

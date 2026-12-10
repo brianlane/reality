@@ -1,7 +1,10 @@
 import { getAuthUser, requireAdmin } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { errorResponse, successResponse } from "@/lib/api-response";
-import { generateBriefing } from "@/lib/agent/briefing-generator";
+import {
+  BriefingError,
+  generateBriefing,
+} from "@/lib/agent/briefing-generator";
 
 type RouteParams = {
   params: Promise<{ id: string }>;
@@ -71,12 +74,15 @@ export async function POST(request: Request, { params }: RouteParams) {
     });
     return successResponse({ briefing }, 201);
   } catch (err) {
+    if (err instanceof BriefingError) {
+      return errorResponse(err.code, err.message, err.status);
+    }
     const message = err instanceof Error ? err.message : String(err);
-    const status = message.includes("not configured") ? 503 : 500;
+    const notConfigured = message.includes("not configured");
     return errorResponse(
-      status === 503 ? "AGENT_NOT_CONFIGURED" : "GENERATION_FAILED",
+      notConfigured ? "AGENT_NOT_CONFIGURED" : "GENERATION_FAILED",
       message,
-      status,
+      notConfigured ? 503 : 500,
     );
   }
 }
