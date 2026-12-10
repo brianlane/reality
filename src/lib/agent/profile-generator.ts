@@ -1,4 +1,5 @@
 import { generateObject } from "ai";
+import { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { logger } from "@/lib/logger";
@@ -40,15 +41,40 @@ export type ProfileDimensions = z.infer<typeof profileDimensionsSchema>;
 const MAX_ANSWER_CHARS = 600;
 const MAX_PROMPT_CHARS = 12000;
 
-function formatAnswer(value: unknown, richText: string | null): string {
-  const text =
-    (typeof value === "string" && value.trim()) ||
-    richText?.trim() ||
-    (value == null ? "" : JSON.stringify(value));
-  if (!text) return "[no answer]";
-  return text.length > MAX_ANSWER_CHARS
-    ? text.slice(0, MAX_ANSWER_CHARS) + "…"
-    : text;
+function typedAnswerText(value: unknown, richText: string | null): string {
+  if (typeof value === "string" && value.trim()) return value.trim();
+  if (richText?.trim()) return richText.trim();
+  // Blank strings are "no typed answer", not the JSON token `""`.
+  if (typeof value === "string" || value == null) return "";
+  return JSON.stringify(value);
+}
+
+function clip(text: string, max: number): string {
+  return text.length > max ? text.slice(0, max) + "…" : text;
+}
+
+/**
+ * Render one answer for the profiling prompt.
+ * Voice-only TEXTAREA responses store the transcript in `voiceTranscript`
+ * while `value` and `richText` stay empty. When both typed text and a
+ * transcript exist, both are included.
+ */
+export function formatAnswer(
+  value: unknown,
+  richText: string | null,
+  voiceTranscript: string | null,
+): string {
+  const typed = typedAnswerText(value, richText);
+  const transcript = voiceTranscript?.trim() ?? "";
+  if (!typed && !transcript) return "[no answer]";
+  if (!transcript) return clip(typed, MAX_ANSWER_CHARS);
+  if (!typed) return clip(transcript, MAX_ANSWER_CHARS);
+
+  const separator = "\n\nVoice transcript: ";
+  const budget = Math.max(0, MAX_ANSWER_CHARS - separator.length);
+  const typedBudget = Math.ceil(budget / 2);
+  const transcriptBudget = Math.max(0, budget - typedBudget);
+  return `${clip(typed, typedBudget)}${separator}${clip(transcript, transcriptBudget)}`;
 }
 
 const SYSTEM_PROMPT = `You are the profiling engine for a curated matchmaking service. Given an applicant's questionnaire answers, derive structured Tier 1 compatibility dimensions.
@@ -61,9 +87,13 @@ Rules:
 
 /**
  * Generate (or refresh) an applicant's AgentProfile from their
- * questionnaire answers. Idempotent: skips the LLM call when no answer
- * changed since the profile was generated. Never throws — safe for
- * fire-and-forget use after submission.
+ * questionnaire answers, including voice transcripts. Idempotent: skips the
+ * LLM call when no answer changed since the profile was generated. Never
+ * throws — safe for fire-and-forget use after submission.
+ *
+ * `generatedAt` is the time the answers were read, not when the model
+ * returned. A transcript saved during the call stays newer than that stamp,
+ * and a slower run cannot overwrite a profile written from a later snapshot.
  */
 export async function generateAgentProfile(applicantId: string): Promise<void> {
   if (!isAgentConfigured()) {
@@ -78,16 +108,24 @@ export async function generateAgentProfile(applicantId: string): Promise<void> {
       updatedAt: Date;
       value: unknown;
       richText: string | null;
+      voiceTranscript: string | null;
       question: {
         prompt: string;
         type: string;
         section: { title: string } | null;
       };
     };
+    // Before the read, so the stamp is the snapshot sent to Gemini. An answer
+    // written while the model runs has updatedAt > snapshotAt.
+    const snapshotAt = new Date();
     const [answers, existing] = (await Promise.all([
       db.questionnaireAnswer.findMany({
         where: { applicantId },
-        include: {
+        select: {
+          updatedAt: true,
+          value: true,
+          richText: true,
+          voiceTranscript: true,
           question: {
             select: {
               prompt: true,
@@ -127,7 +165,7 @@ export async function generateAgentProfile(applicantId: string): Promise<void> {
     const qaPairs = answers
       .map(
         (a) =>
-          `Q [${a.question.section?.title ?? "General"}]: ${a.question.prompt}\nA: ${formatAnswer(a.value, a.richText)}`,
+          `Q [${a.question.section?.title ?? "General"}]: ${a.question.prompt}\nA: ${formatAnswer(a.value, a.richText, a.voiceTranscript)}`,
       )
       .join("\n\n");
     const prompt =
@@ -142,23 +180,18 @@ export async function generateAgentProfile(applicantId: string): Promise<void> {
       prompt: `Applicant questionnaire answers:\n\n${prompt}`,
     });
 
-    await db.agentProfile.upsert({
-      where: { applicantId },
-      update: {
-        version: { increment: 1 },
-        depth: "THIN",
-        dimensions: dimensions as object,
-        sources: { questionnaireAt: new Date().toISOString() },
-        generatedAt: new Date(),
-      },
-      create: {
-        applicantId,
-        version: 1,
-        depth: "THIN",
-        dimensions: dimensions as object,
-        sources: { questionnaireAt: new Date().toISOString() },
-      },
-    });
+    const wrote = await persistProfileSnapshot(
+      applicantId,
+      snapshotAt,
+      dimensions,
+    );
+    if (!wrote) {
+      logger.info(
+        "Agent profile write skipped: a newer snapshot is already stored",
+        { applicantId, snapshotAt: snapshotAt.toISOString() },
+      );
+      return;
+    }
 
     logger.info("Agent profile generated", {
       applicantId,
@@ -167,6 +200,96 @@ export async function generateAgentProfile(applicantId: string): Promise<void> {
     });
   } catch (err) {
     logger.error("Agent profile generation failed", {
+      applicantId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+/**
+ * Store a profile computed from answers read at `snapshotAt`.
+ * Returns false when a newer snapshot is already stored.
+ *
+ * Update only rows stamped earlier than this snapshot. Create when no row
+ * exists. A unique conflict means another run inserted first; apply the same
+ * "older snapshot loses" guard instead of overwriting it.
+ *
+ * These statements run on the top-level client, each in its own autocommit.
+ * PostgreSQL aborts an interactive transaction on unique violation, so the
+ * P2002 retry must not share a transaction with the failed create.
+ */
+async function persistProfileSnapshot(
+  applicantId: string,
+  snapshotAt: Date,
+  dimensions: ProfileDimensions,
+): Promise<boolean> {
+  const snapshot = {
+    depth: "THIN" as const,
+    dimensions: dimensions as object,
+    sources: { questionnaireAt: snapshotAt.toISOString() },
+    generatedAt: snapshotAt,
+  };
+  const olderThanSnapshot = {
+    where: { applicantId, generatedAt: { lt: snapshotAt } },
+    data: { ...snapshot, version: { increment: 1 } },
+  };
+
+  const updated = await db.agentProfile.updateMany(olderThanSnapshot);
+  if (updated.count > 0) return true;
+
+  const current = await db.agentProfile.findUnique({
+    where: { applicantId },
+    select: { id: true },
+  });
+  if (current) return false;
+
+  try {
+    await db.agentProfile.create({
+      data: { applicantId, version: 1, ...snapshot },
+    });
+    return true;
+  } catch (err) {
+    if (
+      err instanceof Prisma.PrismaClientKnownRequestError &&
+      err.code === "P2002"
+    ) {
+      const retry = await db.agentProfile.updateMany(olderThanSnapshot);
+      return retry.count > 0;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Schedule a profile refresh after a voice transcript is stored.
+ *
+ * Submission already schedules generation, but transcription often finishes
+ * later. Refresh only when that submit-time job would already have run:
+ * the applicant has submitted, or an agent profile already exists. No-ops
+ * otherwise so in-progress questionnaires wait for submit. Never throws.
+ * Callers inside `after()` should await this so the work stays alive without
+ * blocking the HTTP response.
+ */
+export async function scheduleAgentProfileAfterVoiceTranscript(
+  applicantId: string,
+): Promise<void> {
+  try {
+    const [profile, applicant] = await Promise.all([
+      db.agentProfile.findUnique({
+        where: { applicantId },
+        select: { id: true },
+      }),
+      db.applicant.findUnique({
+        where: { id: applicantId },
+        select: { submittedAt: true },
+      }),
+    ]);
+
+    if (!profile && !applicant?.submittedAt) return;
+
+    await generateAgentProfile(applicantId);
+  } catch (err) {
+    logger.error("Agent profile regeneration after voice transcript failed", {
       applicantId,
       error: err instanceof Error ? err.message : String(err),
     });
