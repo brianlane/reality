@@ -111,9 +111,11 @@ describe("applicant match debrief", () => {
     expect(db.$transaction).toHaveBeenCalledTimes(1);
 
     const { sql, values } = readRawCall(vi.mocked(db.$executeRaw));
-    expect(sql).toContain("jsonb_set");
+    expect(sql).toContain("jsonb_build_object");
+    expect(sql).toContain("'debriefs'");
     expect(sql).toContain('"day30FollowUp"');
     expect(sql).toContain("||");
+    expect(sql).not.toMatch(/jsonb_set/);
     expect(values).toContain("match-1");
     expect(values).toContain("applicant");
     const patch = values.find(

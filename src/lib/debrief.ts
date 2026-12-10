@@ -171,9 +171,13 @@ type RawExecutor = {
 
 /**
  * Merge one side's debrief into Match.day30FollowUp in a single UPDATE.
- * The statement reads the current JSON on the row, so a concurrent submit
- * from the other person cannot replace `debriefs` with a stale snapshot.
- * Postgres re-evaluates the SET expression after waiting on the row lock.
+ *
+ * `jsonb_set` does not create missing parents, and it returns null when the
+ * column is null, so a successful UPDATE can still drop the patch. This
+ * builds the document with `||`, which creates `debriefs` and the side key
+ * when they are missing and merges into them when they already exist.
+ * The expression reads the current row, so a concurrent submit from the
+ * other person cannot replace their side with a stale snapshot.
  */
 export async function atomicMergeSideDebrief(
   executor: RawExecutor,
@@ -186,22 +190,43 @@ export async function atomicMergeSideDebrief(
   const updated = await executor.$executeRaw`
     UPDATE "Match"
     SET
-      "day30FollowUp" = jsonb_set(
-        COALESCE(
-          CASE
-            WHEN jsonb_typeof("day30FollowUp") = 'object' THEN "day30FollowUp"
-          END,
-          '{}'::jsonb
+      "day30FollowUp" = (
+        WITH doc AS (
+          SELECT COALESCE(
+            CASE
+              WHEN jsonb_typeof("day30FollowUp") = 'object' THEN "day30FollowUp"
+            END,
+            '{}'::jsonb
+          ) AS value
         ),
-        ARRAY['debriefs', ${side}],
-        COALESCE(
-          CASE
-            WHEN jsonb_typeof("day30FollowUp" #> ARRAY['debriefs', ${side}]) = 'object'
-            THEN "day30FollowUp" #> ARRAY['debriefs', ${side}]
-          END,
-          '{}'::jsonb
-        ) || ${patchJson}::jsonb,
-        true
+        debriefs AS (
+          SELECT COALESCE(
+            CASE
+              WHEN jsonb_typeof(doc.value->'debriefs') = 'object'
+              THEN doc.value->'debriefs'
+            END,
+            '{}'::jsonb
+          ) AS value
+          FROM doc
+        ),
+        side_doc AS (
+          SELECT COALESCE(
+            CASE
+              WHEN jsonb_typeof(debriefs.value -> ${side}::text) = 'object'
+              THEN debriefs.value -> ${side}::text
+            END,
+            '{}'::jsonb
+          ) AS value
+          FROM debriefs
+        )
+        SELECT doc.value || jsonb_build_object(
+          'debriefs',
+          debriefs.value || jsonb_build_object(
+            ${side}::text,
+            side_doc.value || ${patchJson}::jsonb
+          )
+        )
+        FROM doc, debriefs, side_doc
       ),
       "updatedAt" = CURRENT_TIMESTAMP
     WHERE id = ${matchId}

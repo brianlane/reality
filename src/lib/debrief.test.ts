@@ -184,9 +184,12 @@ describe("atomicMergeSideDebrief", () => {
       ...unknown[],
     ];
     const sql = Array.from(strings).join(" ");
-    expect(sql).toContain("jsonb_set");
+    expect(sql).toContain("jsonb_build_object");
+    expect(sql).toContain("'debriefs'");
+    expect(sql).toContain("doc.value->'debriefs'");
     expect(sql).toContain('"day30FollowUp"');
     expect(sql).toContain("||");
+    expect(sql).not.toMatch(/jsonb_set/);
     expect(sql).not.toMatch(/FOR UPDATE/i);
     expect(values).toContain("match-1");
     expect(values).toContain("partner");
