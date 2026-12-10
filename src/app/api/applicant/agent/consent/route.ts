@@ -2,25 +2,12 @@ import { getAuthUser, isAdminEmail } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { errorResponse, successResponse } from "@/lib/api-response";
 import { getApplicantByEmail } from "@/lib/applicant-helpers";
-
-// Tier 1 dimension keys the agent is allowed to share. The consent record
-// stores per-dimension opt-outs; unknown keys are rejected.
-const SHARABLE_DIMENSIONS = [
-  "attachment",
-  "conflict",
-  "values",
-  "lifeArchitecture",
-  "readiness",
-  "family",
-] as const;
-
-type DimensionKey = (typeof SHARABLE_DIMENSIONS)[number];
-
-const DEFAULT_CONSENT = {
-  dimensionToggles: {} as Record<DimensionKey, boolean>,
-  pouchReviewMode: false,
-  agentPaused: false,
-};
+import {
+  DEFAULT_CONSENT,
+  SHARABLE_DIMENSIONS,
+  isSharableDimension,
+  normalizeDimensionToggles,
+} from "@/lib/agent-consent";
 
 async function requireApplicant() {
   const auth = await getAuthUser();
@@ -51,8 +38,7 @@ function serialize(consent: {
   updatedAt: Date;
 }) {
   return {
-    dimensionToggles:
-      (consent.dimensionToggles as Record<string, boolean>) ?? {},
+    dimensionToggles: normalizeDimensionToggles(consent.dimensionToggles),
     pouchReviewMode: consent.pouchReviewMode,
     agentPaused: consent.agentPaused,
     updatedAt: consent.updatedAt.toISOString(),
@@ -64,7 +50,7 @@ export async function GET() {
   const { applicant, error } = await requireApplicant();
   if (error) return error;
 
-  // First visit creates the default consent record (opt-in with safe defaults).
+  // First visit stores an explicit opt-in record: every dimension starts disabled.
   const consent = await db.agentConsent.upsert({
     where: { applicantId: applicant.id },
     update: {},
@@ -107,7 +93,7 @@ export async function PUT(request: Request) {
     }
     const cleaned: Record<string, boolean> = {};
     for (const [key, value] of Object.entries(dimensionToggles)) {
-      if (!(SHARABLE_DIMENSIONS as readonly string[]).includes(key)) {
+      if (!isSharableDimension(key)) {
         return errorResponse("INVALID_BODY", `Unknown dimension: ${key}`, 400, [
           { field: "dimensionToggles", message: `Unknown dimension: ${key}` },
         ]);
@@ -121,7 +107,9 @@ export async function PUT(request: Request) {
       }
       cleaned[key] = value;
     }
-    data.dimensionToggles = cleaned;
+    // Omitted dimensions are stored as false so an empty or partial map
+    // cannot be read later as blanket authorization.
+    data.dimensionToggles = normalizeDimensionToggles(cleaned);
   }
   if (pouchReviewMode !== undefined) {
     if (typeof pouchReviewMode !== "boolean") {

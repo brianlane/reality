@@ -1,15 +1,15 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import {
+  consentFromPayload,
+  isDimensionEnabled,
+  type ConsentView,
+} from "@/lib/agent-consent";
 
-type ConsentState = {
-  dimensionToggles: Record<string, boolean>;
-  pouchReviewMode: boolean;
-  agentPaused: boolean;
-  sharableDimensions: string[];
-};
+type ConsentState = ConsentView;
 
 const DIMENSION_LABELS: Record<string, string> = {
   attachment: "Attachment style",
@@ -24,27 +24,35 @@ const DIMENSION_LABELS: Record<string, string> = {
  * Applicant-facing consent controls for the agent-to-agent compatibility
  * feature. Lets the principal decide what their agent may share, require
  * per-exchange review, or pause the agent entirely (kill switch).
+ * Dimensions stay disabled until the applicant explicitly opts in.
  */
 export function AgentConsentPanel() {
   const [consent, setConsent] = useState<ConsentState | null>(null);
   const [saving, setSaving] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedAt, setSavedAt] = useState<string | null>(null);
 
-  useEffect(() => {
-    fetch("/api/applicant/agent/consent")
-      .then(async (res) => {
-        if (!res.ok) throw new Error("Failed to load consent settings");
-        const data = await res.json();
-        setConsent({
-          dimensionToggles: data.dimensionToggles ?? {},
-          pouchReviewMode: data.pouchReviewMode ?? false,
-          agentPaused: data.agentPaused ?? false,
-          sharableDimensions: data.sharableDimensions ?? [],
-        });
-      })
-      .catch((e: Error) => setError(e.message));
+  const refresh = useCallback(async () => {
+    setRefreshing(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/applicant/agent/consent");
+      if (!res.ok) throw new Error("Failed to load consent settings");
+      const data: unknown = await res.json();
+      setConsent(consentFromPayload(data));
+    } catch (e: unknown) {
+      setError(
+        e instanceof Error ? e.message : "Failed to load consent settings",
+      );
+    } finally {
+      setRefreshing(false);
+    }
   }, []);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
 
   async function save(next: ConsentState) {
     setSaving(true);
@@ -59,13 +67,21 @@ export function AgentConsentPanel() {
           agentPaused: next.agentPaused,
         }),
       });
+      const data: unknown = await res.json().catch(() => null);
       if (!res.ok) {
-        const data = await res.json().catch(() => null);
-        throw new Error(
-          data?.error?.message ?? "Failed to save consent settings",
-        );
+        const message =
+          data &&
+          typeof data === "object" &&
+          "error" in data &&
+          data.error &&
+          typeof data.error === "object" &&
+          "message" in data.error &&
+          typeof data.error.message === "string"
+            ? data.error.message
+            : "Failed to save consent settings";
+        throw new Error(message);
       }
-      setConsent(next);
+      setConsent(data ? consentFromPayload(data) : next);
       setSavedAt(new Date().toLocaleTimeString());
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : "Failed to save");
@@ -101,6 +117,7 @@ export function AgentConsentPanel() {
     consent.sharableDimensions.length > 0
       ? consent.sharableDimensions
       : Object.keys(DIMENSION_LABELS);
+  const busy = saving || refreshing;
 
   return (
     <Card className="p-6 space-y-6">
@@ -109,18 +126,18 @@ export function AgentConsentPanel() {
         <p className="text-sm text-muted-foreground mt-1">
           Your AI agent only ever shares structured summaries with another agent
           — never your stories, messages, or details. Control what it may share
-          here.
+          here. Nothing is shared until you turn a dimension on.
         </p>
       </div>
 
       {error && <p className="text-sm text-red-600">{error}</p>}
 
-      <fieldset disabled={saving} className="space-y-3">
+      <fieldset disabled={busy} className="space-y-3">
         <legend className="text-sm font-medium mb-1">
           Dimensions your agent may share
         </legend>
         {dims.map((dim) => {
-          const enabled = consent.dimensionToggles[dim] !== false;
+          const enabled = isDimensionEnabled(consent.dimensionToggles, dim);
           return (
             <label key={dim} className="flex items-center gap-3 text-sm">
               <input
@@ -146,7 +163,7 @@ export function AgentConsentPanel() {
         <input
           type="checkbox"
           checked={consent.pouchReviewMode}
-          disabled={saving}
+          disabled={busy}
           onChange={(e) => update({ pouchReviewMode: e.target.checked })}
           className="h-4 w-4 mt-0.5"
         />
@@ -163,7 +180,7 @@ export function AgentConsentPanel() {
           <input
             type="checkbox"
             checked={consent.agentPaused}
-            disabled={saving}
+            disabled={busy}
             onChange={(e) => update({ agentPaused: e.target.checked })}
             className="h-4 w-4 mt-0.5"
           />
@@ -179,16 +196,14 @@ export function AgentConsentPanel() {
       <div className="text-xs text-muted-foreground">
         {saving
           ? "Saving…"
-          : savedAt
-            ? `Saved at ${savedAt}`
-            : "Changes save automatically."}
+          : refreshing
+            ? "Refreshing…"
+            : savedAt
+              ? `Saved at ${savedAt}`
+              : "Changes save automatically. Nothing is shared until you opt in."}
       </div>
 
-      <Button
-        variant="outline"
-        disabled={saving}
-        onClick={() => consent && void save(consent)}
-      >
+      <Button variant="outline" disabled={busy} onClick={() => void refresh()}>
         Refresh
       </Button>
     </Card>
