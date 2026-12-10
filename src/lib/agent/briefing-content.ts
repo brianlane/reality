@@ -32,6 +32,76 @@ function byLowestSimilarity(a: WeakSpotSource, b: WeakSpotSource): number {
   return b.effectiveWeight - a.effectiveWeight;
 }
 
+function byHighestSimilarity(a: WeakSpotSource, b: WeakSpotSource): number {
+  if (a.similarity !== b.similarity) return b.similarity - a.similarity;
+  return b.effectiveWeight - a.effectiveWeight;
+}
+
+/**
+ * Engine cross-pair rows look like `[Cross-pair: Pets] Do you have pets?`.
+ * Status and preference share one combined similarity, so they are not two
+ * independent misses.
+ */
+const CROSS_PAIR_PROMPT = /^\[Cross-pair: ([^\]]+)\]\s*(.*)$/;
+
+function crossPairLabel(name: string, questions: readonly string[]): string {
+  if (questions.length === 0) return name;
+  return `${name}: ${questions.join(" ")}`;
+}
+
+/**
+ * One entry per cross-pair, using the shared similarity and the sum of the
+ * two question weights. The `[Cross-pair: …]` marker is dropped so applicant
+ * copy does not repeat it.
+ */
+function collapseCrossPairRows(
+  breakdown: readonly WeakSpotSource[],
+): WeakSpotSource[] {
+  const collapsed: WeakSpotSource[] = [];
+  const drafts = new Map<
+    string,
+    { questions: string[]; similarity: number; at: number }
+  >();
+
+  for (const row of breakdown) {
+    const match = CROSS_PAIR_PROMPT.exec(row.prompt.trim());
+    if (!match) {
+      collapsed.push(row);
+      continue;
+    }
+
+    const name = match[1].trim();
+    const question = match[2].trim();
+    const draft = drafts.get(name);
+    if (!draft) {
+      const questions = question ? [question] : [];
+      drafts.set(name, {
+        questions,
+        similarity: row.similarity,
+        at: collapsed.length,
+      });
+      collapsed.push({
+        prompt: crossPairLabel(name, questions),
+        similarity: row.similarity,
+        effectiveWeight: row.effectiveWeight,
+      });
+      continue;
+    }
+
+    if (question && !draft.questions.includes(question)) {
+      draft.questions.push(question);
+    }
+    const existing = collapsed[draft.at];
+    collapsed[draft.at] = {
+      prompt: crossPairLabel(name, draft.questions),
+      similarity: draft.similarity,
+      effectiveWeight: existing.effectiveWeight + row.effectiveWeight,
+    };
+  }
+
+  return collapsed;
+}
+
 export function rankWeakSpots(
   breakdown: readonly WeakSpotSource[],
   limit = WEAK_SPOT_LIMIT,
@@ -60,23 +130,24 @@ export type QualitativePairing = {
  * Question prompts only. Similarity and weight decide the order and the
  * bucket, and neither number is returned — applicant prompts must not
  * carry a score the model can repeat.
+ *
+ * Cross-pair status and preference rows share one combined similarity, so
+ * they collapse into a single entry before bucketing.
  */
 export function qualitativePairing(
   breakdown: readonly WeakSpotSource[],
   limit = WEAK_SPOT_LIMIT,
 ): QualitativePairing {
-  const tension = breakdown
+  const rows = collapseCrossPairRows(breakdown);
+  const tension = rows
     .filter((row) => row.similarity < TENSION_BELOW)
     .sort(byLowestSimilarity)
     .slice(0, limit)
     .map((row) => row.prompt);
 
-  const alignment = breakdown
+  const alignment = rows
     .filter((row) => row.similarity >= ALIGNMENT_AT)
-    .sort((a, b) => {
-      if (a.similarity !== b.similarity) return b.similarity - a.similarity;
-      return b.effectiveWeight - a.effectiveWeight;
-    })
+    .sort(byHighestSimilarity)
     .slice(0, limit)
     .map((row) => row.prompt);
 

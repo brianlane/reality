@@ -82,6 +82,60 @@ describe("qualitativePairing", () => {
     const described = qualitativePairing(breakdown);
     expect(JSON.stringify(described)).not.toMatch(/\d/);
   });
+
+  it("collapses cross-pair rows into one entry and drops the internal prefix", () => {
+    const described = qualitativePairing([
+      {
+        prompt: "[Cross-pair: Pets] Do you have pets?",
+        similarity: 0.4,
+        effectiveWeight: 1,
+      },
+      {
+        prompt:
+          "[Cross-pair: Pets] How do you feel about a partner having pets?",
+        similarity: 0.4,
+        effectiveWeight: 1,
+      },
+      {
+        prompt: "A sharper independent disagreement",
+        similarity: 0.1,
+        effectiveWeight: 0.2,
+      },
+      {
+        prompt: "Same similarity, heavier independent question",
+        similarity: 0.4,
+        effectiveWeight: 5,
+      },
+      {
+        prompt: "[Cross-pair: Children] Do you have children?",
+        similarity: 0.9,
+        effectiveWeight: 1,
+      },
+      {
+        prompt: "[Cross-pair: Children] Would you date someone with children?",
+        similarity: 0.9,
+        effectiveWeight: 1,
+      },
+    ]);
+
+    expect(described).toEqual({
+      tension: [
+        "A sharper independent disagreement",
+        "Same similarity, heavier independent question",
+        "Pets: Do you have pets? How do you feel about a partner having pets?",
+      ],
+      alignment: [
+        "Children: Do you have children? Would you date someone with children?",
+      ],
+    });
+    expect(JSON.stringify(described)).not.toContain("[Cross-pair:");
+    expect(
+      described.tension.filter((line) => line.startsWith("Pets:")),
+    ).toHaveLength(1);
+    expect(
+      described.alignment.filter((line) => line.startsWith("Children:")),
+    ).toHaveLength(1);
+  });
 });
 
 describe("resolveDealbreakerPrompts", () => {
