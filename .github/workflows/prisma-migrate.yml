@@ -1,0 +1,41 @@
+# Vercel's native GitHub integration deploys the app. This workflow only runs
+# production Prisma migrations, which replaces the failing VERCEL_TOKEN deploy
+# workflow without putting DIRECT_DATABASE_URL on Vercel builds.
+# workflow_dispatch is gated to main so a manual run cannot load another ref's
+# Prisma config or migrations with production database secrets.
+name: Prisma Migrate
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  migrate:
+    if: github.ref == 'refs/heads/main'
+    # Per-ref group lives on this job so a non-main dispatch cannot join or
+    # replace a queued main migration. Checkout uses the triggering commit.
+    concurrency:
+      group: prisma-migrate-${{ github.ref }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run Prisma migrations
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DIRECT_DATABASE_URL: ${{ secrets.DIRECT_DATABASE_URL }}
+        run: npx prisma migrate deploy
