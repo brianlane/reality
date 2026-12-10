@@ -511,6 +511,51 @@ describe("generateBriefing applicant consent", () => {
   });
 });
 
+describe("generateBriefing audience numbers", () => {
+  it("keeps the compatibility score off the applicant prompt and on the curator prompt", async () => {
+    seedStandingShare();
+
+    await generateBriefing({
+      applicantId: "applicant-a",
+      candidateId: "candidate-b",
+      audience: "APPLICANT",
+    });
+
+    const applicantCall = vi.mocked(generateObject).mock.calls.at(-1)?.[0] as {
+      prompt: string;
+      system: string;
+    };
+    const applicantPrompt = applicantCall.prompt;
+    expect(applicantPrompt).not.toContain("score 42/100");
+    expect(applicantPrompt).not.toContain("/100");
+    expect(applicantPrompt).not.toContain('"similarity"');
+    expect(applicantPrompt).not.toContain('"effectiveWeight"');
+    expect(applicantPrompt).not.toContain("0.2");
+    expect(applicantPrompt).not.toContain("0.95");
+    expect(applicantPrompt).toContain("consent-filtered Tier 1 pouch");
+    expect(applicantPrompt).toContain("secure-attach");
+    expect(applicantPrompt).toContain("Where this pairing is in tension:");
+    expect(applicantPrompt).toContain("- Do you want children?");
+    expect(applicantPrompt).toContain("Where this pairing aligns:");
+    expect(applicantPrompt).toContain("- Favorite color");
+    expect(applicantPrompt).toContain("Do not include numeric scores");
+    expect(applicantCall.system).toContain("Do not include numeric scores");
+    expect(applicantCall.system).not.toContain("42");
+    expect(applicantCall.system).not.toContain("/100");
+
+    await generateBriefing({
+      applicantId: "applicant-a",
+      candidateId: "candidate-b",
+      audience: "CURATOR",
+    });
+
+    const curatorPrompt = promptText();
+    expect(curatorPrompt).toContain("score 42/100");
+    expect(curatorPrompt).toContain('"similarity": 0.2');
+    expect(curatorPrompt).toContain('"effectiveWeight": 4');
+  });
+});
+
 describe("generateBriefing weak spots and dealbreakers", () => {
   it("ranks weak spots by similarity and reports weight separately", async () => {
     seedProfiles();

@@ -27,21 +27,60 @@ function roundMetric(value: number): number {
  * equally small one on a minor question. Similarity and weight stay
  * separate — weightedScore (similarity × weight) is not a compatibility rank.
  */
+function byLowestSimilarity(a: WeakSpotSource, b: WeakSpotSource): number {
+  if (a.similarity !== b.similarity) return a.similarity - b.similarity;
+  return b.effectiveWeight - a.effectiveWeight;
+}
+
 export function rankWeakSpots(
   breakdown: readonly WeakSpotSource[],
   limit = WEAK_SPOT_LIMIT,
 ): WeakSpot[] {
   return [...breakdown]
-    .sort((a, b) => {
-      if (a.similarity !== b.similarity) return a.similarity - b.similarity;
-      return b.effectiveWeight - a.effectiveWeight;
-    })
+    .sort(byLowestSimilarity)
     .slice(0, limit)
     .map((row) => ({
       question: row.prompt,
       similarity: roundMetric(row.similarity),
       effectiveWeight: roundMetric(row.effectiveWeight),
     }));
+}
+
+/** Below this, a question is tension. The compatibility engine uses the same cut for dealbreakers. */
+const TENSION_BELOW = 0.5;
+/** At or above this, a question is alignment. The band in between is left unspoken. */
+const ALIGNMENT_AT = 0.75;
+
+export type QualitativePairing = {
+  tension: string[];
+  alignment: string[];
+};
+
+/**
+ * Question prompts only. Similarity and weight decide the order and the
+ * bucket, and neither number is returned — applicant prompts must not
+ * carry a score the model can repeat.
+ */
+export function qualitativePairing(
+  breakdown: readonly WeakSpotSource[],
+  limit = WEAK_SPOT_LIMIT,
+): QualitativePairing {
+  const tension = breakdown
+    .filter((row) => row.similarity < TENSION_BELOW)
+    .sort(byLowestSimilarity)
+    .slice(0, limit)
+    .map((row) => row.prompt);
+
+  const alignment = breakdown
+    .filter((row) => row.similarity >= ALIGNMENT_AT)
+    .sort((a, b) => {
+      if (a.similarity !== b.similarity) return b.similarity - a.similarity;
+      return b.effectiveWeight - a.effectiveWeight;
+    })
+    .slice(0, limit)
+    .map((row) => row.prompt);
+
+  return { tension, alignment };
 }
 
 /**

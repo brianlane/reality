@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   candidateIdFromContent,
+  qualitativePairing,
   rankWeakSpots,
   resolveDealbreakerPrompts,
   type WeakSpotSource,
@@ -69,6 +70,17 @@ describe("rankWeakSpots", () => {
       "Real disagreement, high weight",
       "Well matched, low weight",
     ]);
+  });
+});
+
+describe("qualitativePairing", () => {
+  it("names tension and alignment without similarity or weight", () => {
+    expect(qualitativePairing(breakdown)).toEqual({
+      tension: ["Do you want children?", "Morning person"],
+      alignment: ["Favorite color"],
+    });
+    const described = qualitativePairing(breakdown);
+    expect(JSON.stringify(described)).not.toMatch(/\d/);
   });
 });
 

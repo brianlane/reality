@@ -8,7 +8,11 @@ import {
 } from "@/lib/matching/weighted-compatibility";
 import { agentModel, isAgentConfigured, AGENT_MODEL_ID } from "./gemini";
 import { buildPouch, PouchError, type Pouch } from "./pouch";
-import { rankWeakSpots, resolveDealbreakerPrompts } from "./briefing-content";
+import {
+  qualitativePairing,
+  rankWeakSpots,
+  resolveDealbreakerPrompts,
+} from "./briefing-content";
 
 const briefingContentSchema = z.object({
   guidance: z
@@ -47,13 +51,24 @@ export type BriefingContent = z.infer<typeof briefingContentSchema>;
 
 export type BriefingAudience = "CURATOR" | "APPLICANT";
 
-const SYSTEM_PROMPT = `You are the briefing engine for a curated matchmaking service. Given two applicants' agent profiles (structured Tier 1 summaries) and their compatibility engine output, write a briefing.
+const CURATOR_SYSTEM_PROMPT = `You are the briefing engine for a curated matchmaking service. Given two applicants' agent profiles (structured Tier 1 summaries) and their compatibility engine output, write a briefing.
 
 Rules:
 - Diagnose, don't decide. Name where the pairing will be tested and which conversations matter early. Never predict success or failure.
 - Ground every fault line in a real difference between the two profiles or a low similarity — never invent tension.
 - similarity is compatibility from 0 (no match) to 1 (full match). effectiveWeight is how much that question matters after importance modulation. Rank fault lines by low similarity, not by similarity times weight.
 - Dealbreaker lines name the question that fired. Treat a violated dealbreaker as a real constraint on the pairing.
+- Threads must be specific to this pair, not generic date advice.
+- Warm, direct tone. No clinical language, no therapy-speak.
+- Output valid JSON matching the schema exactly. No extra text.`;
+
+const APPLICANT_SYSTEM_PROMPT = `You are the briefing engine for a curated matchmaking service. Given two applicants' Tier 1 summaries and a qualitative picture of where they align or may be tested, write a briefing the applicant will read.
+
+Rules:
+- Diagnose, don't decide. Name where the pairing will be tested and which conversations matter early. Never predict success or failure.
+- Ground every fault line in a real difference between the two profiles or a named area of tension — never invent tension.
+- Do not include numeric scores, percentages, weights, ratings, or counts. Write only in words.
+- Dealbreaker lines name the question that fired, without numbers. Treat a violated dealbreaker as a real constraint on the pairing.
 - Threads must be specific to this pair, not generic date advice.
 - Warm, direct tone. No clinical language, no therapy-speak.
 - Output valid JSON matching the schema exactly. No extra text.`;
@@ -284,6 +299,76 @@ function formatDealbreakers(labels: string[]): string {
   return `Dealbreakers violated:\n${labels.map((label) => `- ${label}`).join("\n")}`;
 }
 
+function formatNamedList(
+  title: string,
+  items: string[],
+  empty: string,
+): string {
+  if (items.length === 0) return empty;
+  return `${title}\n${items.map((item) => `- ${item}`).join("\n")}`;
+}
+
+/**
+ * Applicant copy must not see engine numbers. This builder is not given
+ * the score, similarities, or weights, so it cannot place them in the prompt.
+ */
+function buildApplicantPrompt(input: {
+  applicantDimensions: unknown;
+  candidateDimensions: unknown;
+  tension: string[];
+  alignment: string[];
+  dealbreakerLabels: string[];
+}): string {
+  const { tension, alignment } = input;
+  return [
+    `Applicant A profile (Tier 1 dimensions):`,
+    JSON.stringify(input.applicantDimensions ?? {}, null, 1),
+    "",
+    `Applicant B profile (consent-filtered Tier 1 pouch):`,
+    JSON.stringify(input.candidateDimensions ?? {}, null, 1),
+    "",
+    formatNamedList(
+      "Where this pairing is in tension:",
+      tension,
+      "No sharp tension stood out from the questionnaire comparison.",
+    ),
+    "",
+    formatNamedList(
+      "Where this pairing aligns:",
+      alignment,
+      "No strong alignment stood out from the questionnaire comparison.",
+    ),
+    "",
+    formatDealbreakers(input.dealbreakerLabels),
+    "",
+    "Audience: APPLICANT. Write for the applicant: warm, encouraging, never clinical. Do not include numeric scores, percentages, weights, ratings, or counts.",
+  ].join("\n");
+}
+
+function buildCuratorPrompt(input: {
+  applicantDimensions: unknown;
+  candidateSection: string;
+  score: number;
+  questionsScored: number;
+  dealbreakerLabels: string[];
+  weakSpots: ReturnType<typeof rankWeakSpots>;
+}): string {
+  return [
+    `Applicant A profile (Tier 1 dimensions):`,
+    JSON.stringify(input.applicantDimensions ?? {}, null, 1),
+    "",
+    input.candidateSection,
+    "",
+    `Compatibility engine: score ${Math.round(input.score)}/100 across ${input.questionsScored} questions.`,
+    formatDealbreakers(input.dealbreakerLabels),
+    "",
+    "Weakest dimensions (lowest similarity first; similarity and effectiveWeight are separate):",
+    JSON.stringify(input.weakSpots, null, 1),
+    "",
+    "Audience: CURATOR. Write for a professional matchmaker: candid, specific, decision-useful.",
+  ].join("\n");
+}
+
 /**
  * Generate a compatibility briefing for a pair. Consumes the weighted
  * compatibility engine output (score, dealbreakers, per-question
@@ -291,8 +376,10 @@ function formatDealbreakers(labels: string[]): string {
  * Saves a Briefing row and returns it.
  *
  * Applicant-facing generation refuses unless the candidate has recorded
- * consent to share Tier 1, and the prompt then receives only the
- * consent-filtered pouch. Curator briefings may include the full profile.
+ * consent to share Tier 1. That prompt receives the consent-filtered pouch
+ * and qualitative tension or alignment only — never the engine score or
+ * per-question numbers. Curator briefings include the full profile and the
+ * numeric breakdown.
  */
 export async function generateBriefing(input: GenerateBriefingInput) {
   const { applicantId, candidateId, matchId, audience } = input;
@@ -338,35 +425,34 @@ export async function generateBriefing(input: GenerateBriefingInput) {
     await promptsForDealbreakers(scoring),
   );
 
-  const candidateSection = candidateMissing
-    ? "Applicant B has no agent profile yet — brief on Applicant A alone, noting the gap."
-    : audience === "APPLICANT"
-      ? `Applicant B profile (consent-filtered Tier 1 pouch):\n${JSON.stringify(candidateDimensions ?? {}, null, 1)}`
-      : `Applicant B profile (Tier 1 dimensions):\n${JSON.stringify(candidateDimensions ?? {}, null, 1)}`;
-
-  const prompt = [
-    `Applicant A profile (Tier 1 dimensions):`,
-    JSON.stringify(profileA.dimensions ?? {}, null, 1),
-    "",
-    candidateSection,
-    "",
-    `Compatibility engine: score ${Math.round(scoring.score)}/100 across ${scoring.questionsScored} questions.`,
-    formatDealbreakers(dealbreakerLabels),
-    "",
-    "Weakest dimensions (lowest similarity first; similarity and effectiveWeight are separate):",
-    JSON.stringify(weakSpots, null, 1),
-    "",
-    `Audience: ${audience}. ${
-      audience === "CURATOR"
-        ? "Write for a professional matchmaker: candid, specific, decision-useful."
-        : "Write for the applicant: warm, encouraging, never clinical. Do not mention scores or percentages."
-    }`,
-  ].join("\n");
+  const pairing = qualitativePairing(scoring.breakdown);
+  const prompt =
+    audience === "APPLICANT"
+      ? buildApplicantPrompt({
+          applicantDimensions: profileA.dimensions,
+          candidateDimensions,
+          tension: pairing.tension,
+          alignment: pairing.alignment,
+          dealbreakerLabels,
+        })
+      : buildCuratorPrompt({
+          applicantDimensions: profileA.dimensions,
+          candidateSection: candidateMissing
+            ? "Applicant B has no agent profile yet — brief on Applicant A alone, noting the gap."
+            : `Applicant B profile (Tier 1 dimensions):\n${JSON.stringify(candidateDimensions ?? {}, null, 1)}`,
+          score: scoring.score,
+          questionsScored: scoring.questionsScored,
+          dealbreakerLabels,
+          weakSpots,
+        });
 
   const { object: content } = await generateObject({
     model: agentModel(),
     schema: briefingContentSchema,
-    system: SYSTEM_PROMPT,
+    system:
+      audience === "APPLICANT"
+        ? APPLICANT_SYSTEM_PROMPT
+        : CURATOR_SYSTEM_PROMPT,
     prompt,
   });
 
