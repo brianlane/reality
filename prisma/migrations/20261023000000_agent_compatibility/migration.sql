@@ -61,6 +61,9 @@ CREATE TABLE "Briefing" (
 CREATE UNIQUE INDEX "AgentProfile_applicantId_key" ON "AgentProfile"("applicantId");
 
 -- CreateIndex
+CREATE UNIQUE INDEX "AgentProfile_id_applicantId_key" ON "AgentProfile"("id", "applicantId");
+
+-- CreateIndex
 CREATE INDEX "AgentProfile_applicantId_idx" ON "AgentProfile"("applicantId");
 
 -- CreateIndex
@@ -100,7 +103,7 @@ CREATE INDEX "Briefing_deletedAt_idx" ON "Briefing"("deletedAt");
 ALTER TABLE "AgentProfile" ADD CONSTRAINT "AgentProfile_applicantId_fkey" FOREIGN KEY ("applicantId") REFERENCES "Applicant"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
-ALTER TABLE "Briefing" ADD CONSTRAINT "Briefing_agentProfileId_fkey" FOREIGN KEY ("agentProfileId") REFERENCES "AgentProfile"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+ALTER TABLE "Briefing" ADD CONSTRAINT "Briefing_agentProfileId_applicantId_fkey" FOREIGN KEY ("agentProfileId", "applicantId") REFERENCES "AgentProfile"("id", "applicantId") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
 ALTER TABLE "Briefing" ADD CONSTRAINT "Briefing_applicantId_fkey" FOREIGN KEY ("applicantId") REFERENCES "Applicant"("id") ON DELETE CASCADE ON UPDATE CASCADE;
