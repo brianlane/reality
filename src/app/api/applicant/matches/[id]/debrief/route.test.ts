@@ -10,6 +10,8 @@ vi.mock("@/lib/db", () => ({
   db: {
     match: { findFirst: vi.fn(), update: vi.fn() },
     matchAnalytics: { upsert: vi.fn() },
+    $transaction: vi.fn(),
+    $executeRaw: vi.fn(),
   },
 }));
 
@@ -30,9 +32,26 @@ function post(body: unknown) {
   );
 }
 
+function readRawCall(executeRaw: { mock: { calls: unknown[][] } }): {
+  sql: string;
+  values: unknown[];
+} {
+  const call = executeRaw.mock.calls[0];
+  if (!call) {
+    throw new Error("expected $executeRaw to be called");
+  }
+  const [strings, ...values] = call as [TemplateStringsArray, ...unknown[]];
+  return { sql: Array.from(strings).join(" "), values };
+}
+
 describe("applicant match debrief", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.clearAllMocks();
+    const { db } = await import("@/lib/db");
+    vi.mocked(db.$transaction).mockImplementation((async (
+      callback: (tx: typeof db) => unknown,
+    ) => callback(db)) as never);
+    vi.mocked(db.$executeRaw).mockResolvedValue(1 as never);
   });
 
   async function asApplicant() {
@@ -82,40 +101,33 @@ describe("applicant match debrief", () => {
         partnerFeedback: "partner note",
       },
     } as never);
-    vi.mocked(db.match.update).mockResolvedValue({} as never);
     vi.mocked(db.matchAnalytics.upsert).mockResolvedValue({} as never);
 
     const res = await post({ wouldSeeAgain: false });
     expect(res.status).toBe(200);
 
     expect(db.matchAnalytics.upsert).not.toHaveBeenCalled();
-    expect(db.match.update).toHaveBeenCalledTimes(1);
-    const updateArg = vi.mocked(db.match.update).mock.calls[0][0];
-    expect(updateArg.where).toEqual({ id: "match-1" });
-    expect(updateArg.data.day30FollowUp).toMatchObject({
-      source: "follow-up",
-      debriefs: {
-        applicant: {
-          rating: 4,
-          feedback: "Easy conversation",
-          dateHappened: true,
-          wouldSeeAgain: false,
-        },
-        partner: {
-          rating: 2,
-          feedback: "partner note",
-          dateHappened: false,
-          wouldSeeAgain: false,
-        },
-      },
-    });
-    const followUp = updateArg.data.day30FollowUp as {
-      debriefs: { applicant: { submittedAt: string } };
-    };
-    expect(followUp.debriefs.applicant.submittedAt).toEqual(expect.any(String));
-    expect(followUp.debriefs.applicant.submittedAt).not.toBe(
-      "2026-10-01T00:00:00.000Z",
+    expect(db.match.update).not.toHaveBeenCalled();
+    expect(db.$transaction).toHaveBeenCalledTimes(1);
+
+    const { sql, values } = readRawCall(vi.mocked(db.$executeRaw));
+    expect(sql).toContain("jsonb_set");
+    expect(sql).toContain('"day30FollowUp"');
+    expect(sql).toContain("||");
+    expect(values).toContain("match-1");
+    expect(values).toContain("applicant");
+    const patch = values.find(
+      (value) => typeof value === "string" && value.includes("wouldSeeAgain"),
     );
+    expect(JSON.parse(String(patch))).toEqual({
+      wouldSeeAgain: false,
+      submittedAt: expect.any(String),
+    });
+    expect(
+      values.some(
+        (value) => typeof value === "string" && value.includes("partner note"),
+      ),
+    ).toBe(false);
   });
 
   it("updates only the analytics fields included in the partial POST", async () => {
@@ -129,7 +141,6 @@ describe("applicant match debrief", () => {
       day30FollowUp: null,
       analytics: null,
     } as never);
-    vi.mocked(db.match.update).mockResolvedValue({} as never);
     vi.mocked(db.matchAnalytics.upsert).mockResolvedValue({} as never);
 
     const res = await post({ rating: 3 });
@@ -140,11 +151,14 @@ describe("applicant match debrief", () => {
       update: { applicantRating: 3 },
       create: { matchId: "match-1", applicantRating: 3 },
     });
-    const followUp = vi.mocked(db.match.update).mock.calls[0][0].data
-      .day30FollowUp as { debriefs: { applicant: Record<string, unknown> } };
-    expect(followUp.debriefs.applicant.rating).toBe(3);
-    expect(followUp.debriefs.applicant.feedback).toBeUndefined();
-    expect(followUp.debriefs.applicant.wouldSeeAgain).toBeUndefined();
+    const { values } = readRawCall(vi.mocked(db.$executeRaw));
+    const patch = values.find(
+      (value) => typeof value === "string" && value.includes("rating"),
+    );
+    expect(JSON.parse(String(patch))).toMatchObject({ rating: 3 });
+    expect(JSON.parse(String(patch))).not.toHaveProperty("feedback");
+    expect(JSON.parse(String(patch))).not.toHaveProperty("wouldSeeAgain");
+    expect(db.match.update).not.toHaveBeenCalled();
   });
 
   it("returns the saved debrief for the caller's side", async () => {
@@ -183,5 +197,39 @@ describe("applicant match debrief", () => {
         submittedAt: "2026-10-03T00:00:00.000Z",
       },
     });
+  });
+
+  it("does not prefill dateHappened from the shared dateCompleted flag", async () => {
+    await asApplicant();
+    const { db } = await import("@/lib/db");
+    vi.mocked(db.match.findFirst).mockResolvedValue({
+      id: "match-1",
+      applicantId: "someone-else",
+      partnerId: "applicant-1",
+      day30FollowUp: {
+        debriefs: {
+          applicant: {
+            rating: 4,
+            feedback: "Theirs",
+            dateHappened: true,
+            wouldSeeAgain: true,
+          },
+        },
+      },
+      analytics: {
+        dateCompleted: true,
+        applicantRating: 4,
+        applicantFeedback: "Theirs",
+        partnerRating: null,
+        partnerFeedback: null,
+      },
+    } as never);
+
+    const res = await GET(
+      new Request("http://localhost/api/applicant/matches/match-1/debrief"),
+      context,
+    );
+    expect(res.status).toBe(200);
+    await expect(res.json()).resolves.toEqual({ debrief: null });
   });
 });

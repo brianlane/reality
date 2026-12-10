@@ -4,7 +4,7 @@ import { db } from "@/lib/db";
 import { errorResponse, successResponse } from "@/lib/api-response";
 import { getApplicantByEmail } from "@/lib/applicant-helpers";
 import {
-  mergeDebriefFollowUp,
+  atomicMergeSideDebrief,
   resolveSavedDebrief,
   type DebriefPatch,
   type DebriefSide,
@@ -166,7 +166,6 @@ export async function GET(
           applicantFeedback: match.analytics.applicantFeedback,
           partnerRating: match.analytics.partnerRating,
           partnerFeedback: match.analytics.partnerFeedback,
-          dateCompleted: match.analytics.dateCompleted,
         }
       : null,
   });
@@ -178,6 +177,8 @@ export async function GET(
  * Applicant post-date debrief. Captures structured feedback into
  * MatchAnalytics (side-aware) and merges a copy into the match's
  * day30FollowUp JSON. Omitted fields keep their previously saved values.
+ * The JSON merge is one UPDATE against the current row, so a concurrent
+ * submit from the other person cannot drop their side.
  * The conversational agent-led debrief is a later PR.
  */
 export async function POST(
@@ -227,25 +228,27 @@ export async function POST(
     analyticsData.dateCompletedAt = new Date();
   }
 
-  if (Object.keys(analyticsData).length > 0) {
-    await db.matchAnalytics.upsert({
-      where: { matchId: match.id },
-      update: analyticsData,
-      create: { matchId: match.id, ...analyticsData },
-    });
-  }
-
   const submittedAt = new Date().toISOString();
-  const day30FollowUp = mergeDebriefFollowUp(
-    match.day30FollowUp,
-    side,
-    parsed.patch,
-    submittedAt,
-  );
-  await db.match.update({
-    where: { id: match.id },
-    data: { day30FollowUp: day30FollowUp as Prisma.InputJsonValue },
+  const wroteFollowUp = await db.$transaction(async (tx) => {
+    if (Object.keys(analyticsData).length > 0) {
+      await tx.matchAnalytics.upsert({
+        where: { matchId: match.id },
+        update: analyticsData,
+        create: { matchId: match.id, ...analyticsData },
+      });
+    }
+
+    return atomicMergeSideDebrief(
+      tx,
+      match.id,
+      side,
+      parsed.patch,
+      submittedAt,
+    );
   });
+  if (wroteFollowUp !== 1) {
+    return errorResponse("NOT_FOUND", "Match not found", 404);
+  }
 
   return successResponse({ ok: true });
 }

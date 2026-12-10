@@ -20,7 +20,6 @@ export type DebriefAnalytics = {
   applicantFeedback: string | null;
   partnerRating: number | null;
   partnerFeedback: string | null;
-  dateCompleted: boolean | null;
 };
 
 export type DebriefFormValues = {
@@ -91,9 +90,10 @@ export function readSideDebrief(
 }
 
 /**
- * Prefer the JSON debrief, and fill gaps from MatchAnalytics.
- * A partial save used to write omitted JSON fields as null; analytics still
- * holds the rating, feedback, and date-completed flag from that earlier write.
+ * Prefer this side's JSON debrief, and fill rating/feedback gaps from that
+ * side's MatchAnalytics columns. `dateHappened` is never taken from
+ * `MatchAnalytics.dateCompleted`: that flag is shared and only ever set true,
+ * so copying it would mark the other person as having answered.
  */
 export function resolveSavedDebrief(input: {
   day30FollowUp: unknown;
@@ -114,7 +114,7 @@ export function resolveSavedDebrief(input: {
   const saved: SavedDebrief = {
     rating: fromJson?.rating ?? analyticsRating,
     feedback: fromJson?.feedback ?? analyticsFeedback,
-    dateHappened: fromJson?.dateHappened ?? analytics?.dateCompleted ?? null,
+    dateHappened: fromJson?.dateHappened ?? null,
     wouldSeeAgain: fromJson?.wouldSeeAgain ?? null,
     submittedAt: fromJson?.submittedAt ?? null,
   };
@@ -127,6 +127,21 @@ export function resolveSavedDebrief(input: {
     saved.submittedAt !== null;
 
   return hasAny ? saved : null;
+}
+
+/** Fields this save actually sets. Omitted patch keys are left out. */
+export function debriefSidePatch(
+  patch: DebriefPatch,
+  submittedAt: string,
+): Record<string, string | number | boolean> {
+  const next: Record<string, string | number | boolean> = { submittedAt };
+  if (patch.rating !== undefined) next.rating = patch.rating;
+  if (patch.feedback !== undefined) next.feedback = patch.feedback;
+  if (patch.dateHappened !== undefined) next.dateHappened = patch.dateHappened;
+  if (patch.wouldSeeAgain !== undefined) {
+    next.wouldSeeAgain = patch.wouldSeeAgain;
+  }
+  return next;
 }
 
 /**
@@ -143,17 +158,55 @@ export function mergeDebriefFollowUp(
   const debriefs = isRecord(existing.debriefs) ? { ...existing.debriefs } : {};
   const previous = isRecord(debriefs[side]) ? { ...debriefs[side] } : {};
 
-  const next: JsonRecord = { ...previous };
-  if (patch.rating !== undefined) next.rating = patch.rating;
-  if (patch.feedback !== undefined) next.feedback = patch.feedback;
-  if (patch.dateHappened !== undefined) next.dateHappened = patch.dateHappened;
-  if (patch.wouldSeeAgain !== undefined) {
-    next.wouldSeeAgain = patch.wouldSeeAgain;
-  }
-  next.submittedAt = submittedAt;
-
-  debriefs[side] = next;
+  debriefs[side] = { ...previous, ...debriefSidePatch(patch, submittedAt) };
   return { ...existing, debriefs };
+}
+
+type RawExecutor = {
+  $executeRaw: (
+    strings: TemplateStringsArray,
+    ...values: unknown[]
+  ) => Promise<unknown>;
+};
+
+/**
+ * Merge one side's debrief into Match.day30FollowUp in a single UPDATE.
+ * The statement reads the current JSON on the row, so a concurrent submit
+ * from the other person cannot replace `debriefs` with a stale snapshot.
+ * Postgres re-evaluates the SET expression after waiting on the row lock.
+ */
+export async function atomicMergeSideDebrief(
+  executor: RawExecutor,
+  matchId: string,
+  side: DebriefSide,
+  patch: DebriefPatch,
+  submittedAt: string,
+): Promise<number> {
+  const patchJson = JSON.stringify(debriefSidePatch(patch, submittedAt));
+  const updated = await executor.$executeRaw`
+    UPDATE "Match"
+    SET
+      "day30FollowUp" = jsonb_set(
+        COALESCE(
+          CASE
+            WHEN jsonb_typeof("day30FollowUp") = 'object' THEN "day30FollowUp"
+          END,
+          '{}'::jsonb
+        ),
+        ARRAY['debriefs', ${side}],
+        COALESCE(
+          CASE
+            WHEN jsonb_typeof("day30FollowUp" #> ARRAY['debriefs', ${side}]) = 'object'
+            THEN "day30FollowUp" #> ARRAY['debriefs', ${side}]
+          END,
+          '{}'::jsonb
+        ) || ${patchJson}::jsonb,
+        true
+      ),
+      "updatedAt" = CURRENT_TIMESTAMP
+    WHERE id = ${matchId}
+  `;
+  return typeof updated === "number" ? updated : Number(updated);
 }
 
 /** Map a saved debrief onto the form, keeping defaults only for unset fields. */

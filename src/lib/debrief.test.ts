@@ -1,6 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   EMPTY_DEBRIEF_FORM,
+  atomicMergeSideDebrief,
+  debriefSidePatch,
   formValuesFromSavedDebrief,
   mergeDebriefFollowUp,
   resolveSavedDebrief,
@@ -100,7 +102,7 @@ describe("formValuesFromSavedDebrief", () => {
 });
 
 describe("resolveSavedDebrief", () => {
-  it("fills JSON fields a partial save nulled out from match analytics", () => {
+  it("fills this side's rating and feedback from match analytics", () => {
     const saved = resolveSavedDebrief({
       day30FollowUp: {
         debriefs: {
@@ -119,16 +121,84 @@ describe("resolveSavedDebrief", () => {
         applicantFeedback: "Still in analytics",
         partnerRating: 1,
         partnerFeedback: "other side",
-        dateCompleted: true,
       },
     });
 
     expect(saved).toEqual({
       rating: 5,
       feedback: "Still in analytics",
-      dateHappened: true,
+      dateHappened: null,
       wouldSeeAgain: true,
       submittedAt: "2026-10-01T00:00:00.000Z",
     });
+  });
+
+  it("does not copy the shared dateCompleted flag onto a side that has not answered", () => {
+    expect(
+      resolveSavedDebrief({
+        day30FollowUp: {
+          debriefs: {
+            applicant: {
+              rating: 5,
+              feedback: "Great",
+              dateHappened: true,
+              wouldSeeAgain: true,
+              submittedAt: "2026-10-01T00:00:00.000Z",
+            },
+          },
+        },
+        side: "partner",
+        analytics: {
+          applicantRating: 5,
+          applicantFeedback: "Great",
+          partnerRating: null,
+          partnerFeedback: null,
+        },
+      }),
+    ).toBeNull();
+  });
+});
+
+describe("atomicMergeSideDebrief", () => {
+  it("merges only this side's patch into the current row JSON", async () => {
+    const executeRaw = vi.fn().mockResolvedValue(1);
+
+    const updated = await atomicMergeSideDebrief(
+      { $executeRaw: executeRaw },
+      "match-1",
+      "partner",
+      { wouldSeeAgain: true },
+      "2026-10-04T00:00:00.000Z",
+    );
+
+    expect(updated).toBe(1);
+    expect(
+      debriefSidePatch({ wouldSeeAgain: true }, "2026-10-04T00:00:00.000Z"),
+    ).toEqual({
+      wouldSeeAgain: true,
+      submittedAt: "2026-10-04T00:00:00.000Z",
+    });
+
+    const [strings, ...values] = executeRaw.mock.calls[0] as [
+      TemplateStringsArray,
+      ...unknown[],
+    ];
+    const sql = Array.from(strings).join(" ");
+    expect(sql).toContain("jsonb_set");
+    expect(sql).toContain('"day30FollowUp"');
+    expect(sql).toContain("||");
+    expect(sql).not.toMatch(/FOR UPDATE/i);
+    expect(values).toContain("match-1");
+    expect(values).toContain("partner");
+    const patchJson = values.find(
+      (value) => typeof value === "string" && value.startsWith("{"),
+    );
+    expect(JSON.parse(String(patchJson))).toEqual({
+      wouldSeeAgain: true,
+      submittedAt: "2026-10-04T00:00:00.000Z",
+    });
+    expect(JSON.parse(String(patchJson))).not.toHaveProperty("rating");
+    expect(JSON.parse(String(patchJson))).not.toHaveProperty("feedback");
+    expect(JSON.parse(String(patchJson))).not.toHaveProperty("dateHappened");
   });
 });
