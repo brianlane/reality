@@ -1,16 +1,28 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { Prisma } from "@prisma/client";
+
+const { db } = vi.hoisted(() => {
+  const db = {
+    questionnaireAnswer: { findMany: vi.fn() },
+    agentProfile: {
+      findUnique: vi.fn(),
+      updateMany: vi.fn(),
+      create: vi.fn(),
+    },
+    applicant: { findUnique: vi.fn() },
+    $transaction: vi.fn(),
+  };
+  db.$transaction.mockImplementation(
+    async (fn: (tx: typeof db) => Promise<unknown>) => fn(db),
+  );
+  return { db };
+});
 
 vi.mock("ai", () => ({
   generateObject: vi.fn(),
 }));
 
-vi.mock("@/lib/db", () => ({
-  db: {
-    questionnaireAnswer: { findMany: vi.fn() },
-    agentProfile: { findUnique: vi.fn(), upsert: vi.fn() },
-    applicant: { findUnique: vi.fn() },
-  },
-}));
+vi.mock("@/lib/db", () => ({ db }));
 
 vi.mock("@/lib/logger", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -23,7 +35,6 @@ vi.mock("./gemini", () => ({
 }));
 
 import { generateObject } from "ai";
-import { db } from "@/lib/db";
 import { logger } from "@/lib/logger";
 import { isAgentConfigured } from "./gemini";
 import {
@@ -124,7 +135,10 @@ describe("generateAgentProfile", () => {
       object: dimensions,
     } as never);
     vi.mocked(db.agentProfile.findUnique).mockResolvedValue(null as never);
-    vi.mocked(db.agentProfile.upsert).mockResolvedValue({} as never);
+    vi.mocked(db.agentProfile.updateMany).mockResolvedValue({
+      count: 0,
+    } as never);
+    vi.mocked(db.agentProfile.create).mockResolvedValue({} as never);
   });
 
   it("sends a voice-only answer to the model instead of an empty answer", async () => {
@@ -164,6 +178,180 @@ describe("generateAgentProfile", () => {
       "Voice transcript: Location matters more than I typed.",
     );
   });
+
+  it("stamps generatedAt with the snapshot time from before the model call", async () => {
+    const snapshot = new Date("2026-06-01T12:00:00.000Z");
+    const duringCall = new Date("2026-06-01T12:00:05.000Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(snapshot);
+
+    vi.mocked(db.questionnaireAnswer.findMany).mockResolvedValue([
+      answer({
+        updatedAt: new Date("2026-06-01T11:00:00.000Z"),
+        value: "answers read for this snapshot",
+      }),
+    ] as never);
+    vi.mocked(generateObject).mockImplementation(async () => {
+      vi.setSystemTime(duringCall);
+      return { object: dimensions } as never;
+    });
+
+    try {
+      await generateAgentProfile("app-1");
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(db.agentProfile.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        applicantId: "app-1",
+        generatedAt: snapshot,
+        sources: { questionnaireAt: snapshot.toISOString() },
+      }),
+    });
+
+    // Completion time would hide this answer: duringCall <= duringCall skips.
+    // The stored stamp is the earlier snapshot, so the refresh still runs.
+    vi.mocked(db.agentProfile.findUnique).mockResolvedValue({
+      generatedAt: snapshot,
+    } as never);
+    vi.mocked(db.questionnaireAnswer.findMany).mockResolvedValue([
+      answer({
+        updatedAt: duringCall,
+        voiceTranscript: "saved while Gemini was running",
+      }),
+    ] as never);
+    vi.mocked(generateObject).mockClear();
+
+    await generateAgentProfile("app-1");
+
+    expect(generateObject).toHaveBeenCalledOnce();
+  });
+
+  it("does not let an older snapshot overwrite a newer profile", async () => {
+    const older = new Date("2026-06-01T12:00:00.000Z");
+    const newer = new Date("2026-06-01T12:00:02.000Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(older);
+
+    const stored: { generatedAt: Date; dimensions: unknown } = {
+      // Older than the answers, so this run is allowed to call the model.
+      // The newer stamp is written by the other run while the model is in flight.
+      generatedAt: new Date("2026-06-01T10:00:00.000Z"),
+      dimensions: { previous: true },
+    };
+
+    vi.mocked(db.questionnaireAnswer.findMany).mockResolvedValue([
+      answer({
+        updatedAt: new Date("2026-06-01T11:00:00.000Z"),
+        value: "answers from the older read",
+      }),
+    ] as never);
+    vi.mocked(db.agentProfile.findUnique).mockImplementation(async () => ({
+      id: "profile-1",
+      generatedAt: stored.generatedAt,
+    }));
+    vi.mocked(db.agentProfile.updateMany).mockImplementation(async (args) => {
+      const boundary = args.where?.generatedAt;
+      const lt =
+        boundary && typeof boundary === "object" && "lt" in boundary
+          ? boundary.lt
+          : undefined;
+      const nextGeneratedAt = args.data?.generatedAt;
+      if (
+        stored.generatedAt &&
+        lt instanceof Date &&
+        nextGeneratedAt instanceof Date &&
+        stored.generatedAt < lt
+      ) {
+        stored.generatedAt = nextGeneratedAt;
+        stored.dimensions = args.data?.dimensions;
+        return { count: 1 };
+      }
+      return { count: 0 };
+    });
+    vi.mocked(generateObject).mockImplementation(async () => {
+      // A later run commits while this older call is still in flight.
+      stored.generatedAt = newer;
+      stored.dimensions = { newer: true };
+      return { object: dimensions } as never;
+    });
+
+    try {
+      await generateAgentProfile("app-1");
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(stored.generatedAt).toEqual(newer);
+    expect(stored.dimensions).toEqual({ newer: true });
+    expect(db.agentProfile.create).not.toHaveBeenCalled();
+    expect(db.agentProfile.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { applicantId: "app-1", generatedAt: { lt: older } },
+        data: expect.objectContaining({ generatedAt: older }),
+      }),
+    );
+  });
+
+  it("keeps a newer profile when create loses a unique race", async () => {
+    const older = new Date("2026-06-01T12:00:00.000Z");
+    const newer = new Date("2026-06-01T12:00:02.000Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(older);
+
+    const stored = {
+      generatedAt: newer,
+      dimensions: { newer: true } as unknown,
+    };
+
+    vi.mocked(db.questionnaireAnswer.findMany).mockResolvedValue([
+      answer({
+        updatedAt: new Date("2026-06-01T11:00:00.000Z"),
+        value: "older snapshot",
+      }),
+    ] as never);
+    // The read at the start and the in-transaction lookup both miss the row
+    // that the other run inserts before create.
+    vi.mocked(db.agentProfile.findUnique).mockResolvedValue(null as never);
+    vi.mocked(db.agentProfile.create).mockRejectedValue(
+      new Prisma.PrismaClientKnownRequestError("Unique constraint failed", {
+        code: "P2002",
+        clientVersion: "test",
+      }),
+    );
+    vi.mocked(db.agentProfile.updateMany).mockImplementation(async (args) => {
+      const boundary = args.where?.generatedAt;
+      const lt =
+        boundary && typeof boundary === "object" && "lt" in boundary
+          ? boundary.lt
+          : undefined;
+      const nextGeneratedAt = args.data?.generatedAt;
+      if (
+        lt instanceof Date &&
+        nextGeneratedAt instanceof Date &&
+        stored.generatedAt < lt
+      ) {
+        stored.generatedAt = nextGeneratedAt;
+        stored.dimensions = args.data?.dimensions;
+        return { count: 1 };
+      }
+      return { count: 0 };
+    });
+
+    try {
+      await generateAgentProfile("app-1");
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(stored.generatedAt).toEqual(newer);
+    expect(stored.dimensions).toEqual({ newer: true });
+    expect(logger.info).toHaveBeenCalledWith(
+      "Agent profile write skipped: a newer snapshot is already stored",
+      expect.objectContaining({ applicantId: "app-1" }),
+    );
+  });
 });
 
 describe("scheduleAgentProfileAfterVoiceTranscript", () => {
@@ -173,7 +361,10 @@ describe("scheduleAgentProfileAfterVoiceTranscript", () => {
     vi.mocked(generateObject).mockResolvedValue({
       object: dimensions,
     } as never);
-    vi.mocked(db.agentProfile.upsert).mockResolvedValue({} as never);
+    vi.mocked(db.agentProfile.updateMany).mockResolvedValue({
+      count: 0,
+    } as never);
+    vi.mocked(db.agentProfile.create).mockResolvedValue({} as never);
     vi.mocked(db.questionnaireAnswer.findMany).mockResolvedValue([
       answer({ voiceTranscript: "Late transcript about family." }),
     ] as never);
@@ -193,7 +384,14 @@ describe("scheduleAgentProfileAfterVoiceTranscript", () => {
     expect(generateObject).toHaveBeenCalledOnce();
     const prompt = vi.mocked(generateObject).mock.calls[0][0].prompt as string;
     expect(prompt).toContain("Late transcript about family.");
-    expect(db.agentProfile.upsert).toHaveBeenCalledOnce();
+    expect(db.agentProfile.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          applicantId: "app-1",
+          generatedAt: { lt: expect.any(Date) },
+        }),
+      }),
+    );
   });
 
   it("regenerates after submission even before a profile row exists", async () => {

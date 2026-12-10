@@ -1,4 +1,5 @@
 import { generateObject } from "ai";
+import { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { logger } from "@/lib/logger";
@@ -89,6 +90,10 @@ Rules:
  * questionnaire answers, including voice transcripts. Idempotent: skips the
  * LLM call when no answer changed since the profile was generated. Never
  * throws — safe for fire-and-forget use after submission.
+ *
+ * `generatedAt` is the time the answers were read, not when the model
+ * returned. A transcript saved during the call stays newer than that stamp,
+ * and a slower run cannot overwrite a profile written from a later snapshot.
  */
 export async function generateAgentProfile(applicantId: string): Promise<void> {
   if (!isAgentConfigured()) {
@@ -110,6 +115,9 @@ export async function generateAgentProfile(applicantId: string): Promise<void> {
         section: { title: string } | null;
       };
     };
+    // Before the read, so the stamp is the snapshot sent to Gemini. An answer
+    // written while the model runs has updatedAt > snapshotAt.
+    const snapshotAt = new Date();
     const [answers, existing] = (await Promise.all([
       db.questionnaireAnswer.findMany({
         where: { applicantId },
@@ -172,23 +180,18 @@ export async function generateAgentProfile(applicantId: string): Promise<void> {
       prompt: `Applicant questionnaire answers:\n\n${prompt}`,
     });
 
-    await db.agentProfile.upsert({
-      where: { applicantId },
-      update: {
-        version: { increment: 1 },
-        depth: "THIN",
-        dimensions: dimensions as object,
-        sources: { questionnaireAt: new Date().toISOString() },
-        generatedAt: new Date(),
-      },
-      create: {
-        applicantId,
-        version: 1,
-        depth: "THIN",
-        dimensions: dimensions as object,
-        sources: { questionnaireAt: new Date().toISOString() },
-      },
-    });
+    const wrote = await persistProfileSnapshot(
+      applicantId,
+      snapshotAt,
+      dimensions,
+    );
+    if (!wrote) {
+      logger.info(
+        "Agent profile write skipped: a newer snapshot is already stored",
+        { applicantId, snapshotAt: snapshotAt.toISOString() },
+      );
+      return;
+    }
 
     logger.info("Agent profile generated", {
       applicantId,
@@ -201,6 +204,60 @@ export async function generateAgentProfile(applicantId: string): Promise<void> {
       error: err instanceof Error ? err.message : String(err),
     });
   }
+}
+
+/**
+ * Store a profile computed from answers read at `snapshotAt`.
+ * Returns false when a newer snapshot is already stored.
+ *
+ * Update only rows stamped earlier than this snapshot. Create when no row
+ * exists. A unique conflict means another run inserted first; apply the same
+ * "older snapshot loses" guard instead of overwriting it.
+ */
+async function persistProfileSnapshot(
+  applicantId: string,
+  snapshotAt: Date,
+  dimensions: ProfileDimensions,
+): Promise<boolean> {
+  const snapshot = {
+    depth: "THIN" as const,
+    dimensions: dimensions as object,
+    sources: { questionnaireAt: snapshotAt.toISOString() },
+    generatedAt: snapshotAt,
+  };
+
+  return db.$transaction(async (tx) => {
+    const updated = await tx.agentProfile.updateMany({
+      where: { applicantId, generatedAt: { lt: snapshotAt } },
+      data: { ...snapshot, version: { increment: 1 } },
+    });
+    if (updated.count > 0) return true;
+
+    const current = await tx.agentProfile.findUnique({
+      where: { applicantId },
+      select: { id: true },
+    });
+    if (current) return false;
+
+    try {
+      await tx.agentProfile.create({
+        data: { applicantId, version: 1, ...snapshot },
+      });
+      return true;
+    } catch (err) {
+      if (
+        err instanceof Prisma.PrismaClientKnownRequestError &&
+        err.code === "P2002"
+      ) {
+        const retry = await tx.agentProfile.updateMany({
+          where: { applicantId, generatedAt: { lt: snapshotAt } },
+          data: { ...snapshot, version: { increment: 1 } },
+        });
+        return retry.count > 0;
+      }
+      throw err;
+    }
+  });
 }
 
 /**
