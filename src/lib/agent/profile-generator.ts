@@ -213,6 +213,10 @@ export async function generateAgentProfile(applicantId: string): Promise<void> {
  * Update only rows stamped earlier than this snapshot. Create when no row
  * exists. A unique conflict means another run inserted first; apply the same
  * "older snapshot loses" guard instead of overwriting it.
+ *
+ * These statements run on the top-level client, each in its own autocommit.
+ * PostgreSQL aborts an interactive transaction on unique violation, so the
+ * P2002 retry must not share a transaction with the failed create.
  */
 async function persistProfileSnapshot(
   applicantId: string,
@@ -225,39 +229,35 @@ async function persistProfileSnapshot(
     sources: { questionnaireAt: snapshotAt.toISOString() },
     generatedAt: snapshotAt,
   };
+  const olderThanSnapshot = {
+    where: { applicantId, generatedAt: { lt: snapshotAt } },
+    data: { ...snapshot, version: { increment: 1 } },
+  };
 
-  return db.$transaction(async (tx) => {
-    const updated = await tx.agentProfile.updateMany({
-      where: { applicantId, generatedAt: { lt: snapshotAt } },
-      data: { ...snapshot, version: { increment: 1 } },
-    });
-    if (updated.count > 0) return true;
+  const updated = await db.agentProfile.updateMany(olderThanSnapshot);
+  if (updated.count > 0) return true;
 
-    const current = await tx.agentProfile.findUnique({
-      where: { applicantId },
-      select: { id: true },
-    });
-    if (current) return false;
-
-    try {
-      await tx.agentProfile.create({
-        data: { applicantId, version: 1, ...snapshot },
-      });
-      return true;
-    } catch (err) {
-      if (
-        err instanceof Prisma.PrismaClientKnownRequestError &&
-        err.code === "P2002"
-      ) {
-        const retry = await tx.agentProfile.updateMany({
-          where: { applicantId, generatedAt: { lt: snapshotAt } },
-          data: { ...snapshot, version: { increment: 1 } },
-        });
-        return retry.count > 0;
-      }
-      throw err;
-    }
+  const current = await db.agentProfile.findUnique({
+    where: { applicantId },
+    select: { id: true },
   });
+  if (current) return false;
+
+  try {
+    await db.agentProfile.create({
+      data: { applicantId, version: 1, ...snapshot },
+    });
+    return true;
+  } catch (err) {
+    if (
+      err instanceof Prisma.PrismaClientKnownRequestError &&
+      err.code === "P2002"
+    ) {
+      const retry = await db.agentProfile.updateMany(olderThanSnapshot);
+      return retry.count > 0;
+    }
+    throw err;
+  }
 }
 
 /**

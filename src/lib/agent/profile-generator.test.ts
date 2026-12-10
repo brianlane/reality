@@ -12,9 +12,11 @@ const { db } = vi.hoisted(() => {
     applicant: { findUnique: vi.fn() },
     $transaction: vi.fn(),
   };
-  db.$transaction.mockImplementation(
-    async (fn: (tx: typeof db) => Promise<unknown>) => fn(db),
-  );
+  db.$transaction.mockImplementation(() => {
+    throw new Error(
+      "AgentProfile writes must not use an interactive transaction; PostgreSQL aborts it after a unique violation",
+    );
+  });
   return { db };
 });
 
@@ -285,6 +287,7 @@ describe("generateAgentProfile", () => {
 
     expect(stored.generatedAt).toEqual(newer);
     expect(stored.dimensions).toEqual({ newer: true });
+    expect(db.$transaction).not.toHaveBeenCalled();
     expect(db.agentProfile.create).not.toHaveBeenCalled();
     expect(db.agentProfile.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -311,8 +314,9 @@ describe("generateAgentProfile", () => {
         value: "older snapshot",
       }),
     ] as never);
-    // The read at the start and the in-transaction lookup both miss the row
-    // that the other run inserts before create.
+    // The read and the pre-create lookup both miss the row that the other
+    // run inserts before create. The retry must be a new statement, not a
+    // follow-up inside the aborted transaction.
     vi.mocked(db.agentProfile.findUnique).mockResolvedValue(null as never);
     vi.mocked(db.agentProfile.create).mockRejectedValue(
       new Prisma.PrismaClientKnownRequestError("Unique constraint failed", {
@@ -347,8 +351,93 @@ describe("generateAgentProfile", () => {
 
     expect(stored.generatedAt).toEqual(newer);
     expect(stored.dimensions).toEqual({ newer: true });
+    expect(db.$transaction).not.toHaveBeenCalled();
+    const updateOrder = vi.mocked(db.agentProfile.updateMany).mock
+      .invocationCallOrder;
+    const createOrder = vi.mocked(db.agentProfile.create).mock
+      .invocationCallOrder;
+    expect(updateOrder).toHaveLength(2);
+    expect(createOrder).toHaveLength(1);
+    expect(updateOrder[0]).toBeLessThan(createOrder[0]);
+    expect(createOrder[0]).toBeLessThan(updateOrder[1]);
     expect(logger.info).toHaveBeenCalledWith(
       "Agent profile write skipped: a newer snapshot is already stored",
+      expect.objectContaining({ applicantId: "app-1" }),
+    );
+  });
+
+  it("lands a newer snapshot after create loses a unique race", async () => {
+    const older = new Date("2026-06-01T12:00:00.000Z");
+    const newer = new Date("2026-06-01T12:00:02.000Z");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(newer);
+
+    const stored = {
+      present: false,
+      generatedAt: older,
+      dimensions: { previous: true } as unknown,
+    };
+
+    vi.mocked(db.questionnaireAnswer.findMany).mockResolvedValue([
+      answer({
+        updatedAt: new Date("2026-06-01T11:00:00.000Z"),
+        voiceTranscript: "late transcript",
+      }),
+    ] as never);
+    vi.mocked(db.agentProfile.findUnique).mockImplementation(
+      async () =>
+        (stored.present
+          ? { id: "profile-1", generatedAt: stored.generatedAt }
+          : null) as never,
+    );
+    vi.mocked(db.agentProfile.create).mockImplementation(async () => {
+      // The other run inserted the first profile after our empty update.
+      stored.present = true;
+      stored.generatedAt = older;
+      throw new Prisma.PrismaClientKnownRequestError(
+        "Unique constraint failed",
+        {
+          code: "P2002",
+          clientVersion: "test",
+        },
+      );
+    });
+    vi.mocked(db.agentProfile.updateMany).mockImplementation(async (args) => {
+      const boundary = args.where?.generatedAt;
+      const lt =
+        boundary && typeof boundary === "object" && "lt" in boundary
+          ? boundary.lt
+          : undefined;
+      const nextGeneratedAt = args.data?.generatedAt;
+      if (
+        !stored.present ||
+        !(lt instanceof Date) ||
+        !(nextGeneratedAt instanceof Date) ||
+        !(stored.generatedAt < lt)
+      ) {
+        return { count: 0 };
+      }
+      stored.generatedAt = nextGeneratedAt;
+      stored.dimensions = args.data?.dimensions;
+      return { count: 1 };
+    });
+
+    try {
+      await generateAgentProfile("app-1");
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(db.$transaction).not.toHaveBeenCalled();
+    expect(stored.present).toBe(true);
+    expect(stored.generatedAt).toEqual(newer);
+    expect(stored.dimensions).toEqual(
+      expect.objectContaining({
+        attachment: expect.objectContaining({ summary: "s" }),
+      }),
+    );
+    expect(logger.info).toHaveBeenCalledWith(
+      "Agent profile generated",
       expect.objectContaining({ applicantId: "app-1" }),
     );
   });
