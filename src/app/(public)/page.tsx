@@ -100,7 +100,7 @@ export default function HomePage() {
           </p>
           <Link
             href="/how-agents-work"
-            className="mt-8 inline-block rounded-md border border-copper px-6 py-3 font-semibold text-copper hover:bg-copper hover:text-white"
+            className="mt-8 inline-block rounded-md border border-copper px-6 py-3 font-semibold text-copper transition-colors hover:bg-copper hover:text-navy"
           >
             How your agent works
           </Link>

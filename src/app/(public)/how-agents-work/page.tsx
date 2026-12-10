@@ -149,7 +149,7 @@ export default function HowAgentsWorkPage() {
           <div className="mt-8">
             <Link
               href="/apply"
-              className="inline-block rounded-md bg-copper px-8 py-3 font-semibold text-white hover:opacity-90"
+              className="inline-block rounded-md bg-copper px-8 py-3 font-semibold text-navy transition-colors hover:bg-copper-light"
             >
               Apply now
             </Link>
