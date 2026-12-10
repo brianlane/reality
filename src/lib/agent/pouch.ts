@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDimensionEnabled, isSharableDimension } from "@/lib/agent-consent";
 import { db } from "@/lib/db";
 import { logger } from "@/lib/logger";
 
@@ -28,9 +29,10 @@ function hashPayload(payload: unknown): string {
 
 /**
  * Build the Tier 1 summary this applicant's agent is willing to share,
- * filtered by the principal's consent. Returns null when the agent is
- * paused (shares nothing). Never includes raw narrative — dimensions are
- * already structured summaries.
+ * filtered by the principal's consent. A dimension is included only when
+ * it is a sharable key and the toggle is explicitly true; an absent key
+ * is not consent. Returns null when the agent is paused (shares nothing).
+ * Never includes raw narrative — dimensions are already structured summaries.
  */
 export async function buildPouch(applicantId: string): Promise<Pouch | null> {
   const [profile, consent] = await Promise.all([
@@ -48,11 +50,13 @@ export async function buildPouch(applicantId: string): Promise<Pouch | null> {
     );
   }
 
-  const toggles = (consent?.dimensionToggles ?? {}) as Record<string, boolean>;
+  const toggles = consent?.dimensionToggles;
   const all = (profile.dimensions ?? {}) as Record<string, PouchDimension>;
   const dimensions: Record<string, PouchDimension> = {};
   for (const [key, dim] of Object.entries(all)) {
-    if (toggles[key] === false) continue; // explicit opt-out
+    if (!isSharableDimension(key) || !isDimensionEnabled(toggles, key)) {
+      continue;
+    }
     if (!dim || typeof dim.summary !== "string") continue;
     dimensions[key] = {
       summary: dim.summary,
@@ -81,6 +85,9 @@ export async function buildPouch(applicantId: string): Promise<Pouch | null> {
  * principals must approve via UI first — no silent exchange), writes an
  * audit row per direction (dimension names + payload hash only), and
  * returns both pouches for the caller (e.g. briefing generation).
+ *
+ * This path only completes under standing consent, so `consentedAt` is
+ * null. A timestamp would mean the principal approved that exchange.
  */
 export async function runPouchExchange(
   applicantAId: string,
@@ -110,7 +117,6 @@ export async function runPouchExchange(
     throw new PouchError("PAUSED", "Exchange refused: one agent is paused");
   }
 
-  const now = new Date();
   await db.$transaction([
     db.pouchExchange.create({
       data: {
@@ -118,7 +124,8 @@ export async function runPouchExchange(
         toApplicantId: applicantBId,
         dimensionsShared: Object.keys(pouchAtoB.dimensions),
         payloadHash: hashPayload(pouchAtoB),
-        consentedAt: now,
+        // Null is standing consent. A timestamp is explicit approval.
+        consentedAt: null,
       },
     }),
     db.pouchExchange.create({
@@ -127,7 +134,7 @@ export async function runPouchExchange(
         toApplicantId: applicantAId,
         dimensionsShared: Object.keys(pouchBtoA.dimensions),
         payloadHash: hashPayload(pouchBtoA),
-        consentedAt: now,
+        consentedAt: null,
       },
     }),
   ]);
