@@ -116,7 +116,6 @@ export default function AdminBriefingPanel({
     setGenerateError(null);
     setGenerating(false);
     setCandidateId("");
-    generateSeq.current += 1;
   }
 
   const run = useCallback(
@@ -160,8 +159,12 @@ export default function AdminBriefingPanel({
     start(applicantId);
     return () => {
       // Invalidate in-flight work before the next applicant's request starts
-      // and before already-queued responses can apply.
+      // and before already-queued responses can apply. generateSeq is bumped
+      // here rather than during render: react-hooks/refs forbids reading or
+      // writing a ref while rendering, and this cleanup still runs before
+      // paint and before a late generate() response can commit.
       requestSeq.current += 1;
+      generateSeq.current += 1;
       abortRef.current?.abort();
     };
   }, [applicantId, start]);

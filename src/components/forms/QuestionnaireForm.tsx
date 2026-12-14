@@ -720,8 +720,7 @@ export default function QuestionnaireForm({
             errors[question.id] = "This field is required.";
         } else if (question.type === "AGE_RANGE") {
           const ageVal = answer?.value as
-            | { min?: number; max?: number }
-            | undefined;
+            { min?: number; max?: number } | undefined;
           if (ageVal?.min === undefined)
             errors[question.id] = "Please select a minimum age.";
           else if (ageVal?.max === undefined)
@@ -1139,9 +1138,7 @@ export default function QuestionnaireForm({
             }
             if (question.type === "CHECKBOXES") {
               const checkboxOpts = question.options as
-                | CheckboxOptions
-                | string[]
-                | null;
+                CheckboxOptions | string[] | null;
               const options = Array.isArray(checkboxOpts)
                 ? checkboxOpts
                 : checkboxOpts !== null &&

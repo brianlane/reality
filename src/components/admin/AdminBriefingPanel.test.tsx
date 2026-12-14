@@ -264,4 +264,50 @@ describe("AdminBriefingPanel", () => {
     expect(container.textContent).toContain("Match match-be");
     expect(container.textContent).toContain("Generate briefing");
   });
+
+  it("ignores a late generate failure after the applicant changes", async () => {
+    await renderPanel("applicant-a");
+    await settle(
+      pending[0]!,
+      jsonResponse({ briefings: [briefing("b-a", "Alpha fault")] }),
+    );
+
+    const input = container.querySelector(
+      "#briefing-candidate",
+    ) as HTMLInputElement;
+    const valueSetter = Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value",
+    )?.set;
+    await act(async () => {
+      valueSetter?.call(input, "candidate-1");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    const generate = Array.from(container.querySelectorAll("button")).find(
+      (button) => button.textContent === "Generate briefing",
+    );
+    expect(generate).toBeTruthy();
+    await act(async () => {
+      generate!.click();
+    });
+
+    const generateRequest = pending.find((request) =>
+      request.url.endsWith("/briefings/generate"),
+    );
+    expect(generateRequest).toBeTruthy();
+    expect(container.textContent).toContain("Generating…");
+
+    await renderPanel("applicant-b");
+    expect(container.textContent).not.toContain("Generating…");
+
+    await settle(
+      generateRequest!,
+      jsonResponse({ error: { message: "Failed to generate briefing" } }, 500),
+    );
+
+    expect(container.textContent).not.toContain("Failed to generate briefing");
+    expect(container.textContent).not.toContain("Generating…");
+    expect(container.textContent).toContain("Loading");
+  });
 });

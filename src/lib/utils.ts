@@ -3,8 +3,7 @@ export function cn(...inputs: Array<string | undefined | null | false>) {
 }
 
 export type PasswordValidationResult =
-  | { valid: true }
-  | { valid: false; error: string };
+  { valid: true } | { valid: false; error: string };
 
 /**
  * Validates password strength and confirmation match.

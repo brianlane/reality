@@ -13,11 +13,7 @@ import { CopperIcon } from "@/components/ui/copper-icon";
 // ---------------------------------------------------------------------------
 
 type ViewCategory =
-  | "public"
-  | "auth"
-  | "research"
-  | "application-status"
-  | "applicant";
+  "public" | "auth" | "research" | "application-status" | "applicant";
 
 type ViewItem = {
   id: string;
