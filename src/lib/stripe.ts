@@ -1,13 +1,22 @@
 import Stripe from "stripe";
 
+/**
+ * Builds a Stripe client pinned to the API version shipped with the
+ * installed `stripe` package. Hardcoding a version string drifts on every
+ * SDK bump because the types only accept `Stripe.API_VERSION`.
+ */
+export function createStripeClient(secretKey: string): Stripe {
+  return new Stripe(secretKey, {
+    apiVersion: Stripe.API_VERSION,
+  });
+}
+
 const getStripe = () => {
   const secretKey = process.env.STRIPE_SECRET_KEY;
   if (!secretKey) {
     throw new Error("STRIPE_SECRET_KEY is not configured");
   }
-  return new Stripe(secretKey, {
-    apiVersion: "2026-02-25.clover",
-  });
+  return createStripeClient(secretKey);
 };
 
 /**

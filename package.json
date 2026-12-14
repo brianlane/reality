@@ -27,6 +27,8 @@
     "browserslist": "4.29.4",
     "fast-uri": "3.1.9",
     "source-map-js": "1.2.2",
+    "terser": "5.51.4",
+    "vite": "7.3.8",
     "@fastify/busboy": "3.2.2",
     "@ai-sdk/provider-utils": {
       "undici": "6.29.1"

@@ -11,6 +11,9 @@
  * New flow (no client-side transcription):
  *   Voice answer → recording → "Stop recording" → recorded (audio preview)
  *   → "Save recording" → uploading → confirmed ("Voice recording saved ✓")
+ *
+ * Sentry 11 streams spans for the life of the page, so `networkidle` never
+ * settles. These tests wait on the questionnaire controls instead.
  */
 
 import { expect, test, type Page } from "@playwright/test";
@@ -204,7 +207,6 @@ test.describe("voice input on questionnaire", () => {
     await routeFakeSupabaseSignedPut(page);
 
     await page.goto("/apply/questionnaire");
-    await page.waitForLoadState("networkidle");
 
     // ── Step 1: start recording ──────────────────────────────────────────────
     await expect(voiceAnswerButton(page)).toBeVisible();
@@ -291,7 +293,6 @@ test.describe("voice input on questionnaire", () => {
     });
 
     await page.goto("/apply/questionnaire");
-    await page.waitForLoadState("networkidle");
 
     // Attempt to submit with nothing filled in — should be blocked
     await page.getByRole("button", { name: /save and continue/i }).click();
@@ -337,7 +338,6 @@ test.describe("voice input on questionnaire", () => {
     );
 
     await page.goto("/apply/questionnaire");
-    await page.waitForLoadState("networkidle");
 
     await voiceAnswerButton(page).click();
     await expect(
@@ -369,7 +369,6 @@ test.describe("voice input on questionnaire", () => {
     await routeFakeSupabaseSignedPut(page);
 
     await page.goto("/apply/questionnaire");
-    await page.waitForLoadState("networkidle");
 
     // Record and confirm
     await voiceAnswerButton(page).click();
@@ -414,7 +413,6 @@ test.describe("voice input on questionnaire", () => {
     });
 
     await page.goto("/apply/questionnaire");
-    await page.waitForLoadState("networkidle");
 
     await voiceAnswerButton(page).click();
     await page
@@ -453,7 +451,6 @@ test.describe("voice input on questionnaire", () => {
     `);
 
     await page.goto("/apply/questionnaire");
-    await page.waitForLoadState("networkidle");
 
     await voiceAnswerButton(page).click();
 
