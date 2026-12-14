@@ -54,8 +54,7 @@ type QuestionRecord = {
 };
 
 type OptionValidationResult =
-  | { ok: true; value: QuestionnaireOptions }
-  | { ok: false; message: string };
+  { ok: true; value: QuestionnaireOptions } | { ok: false; message: string };
 
 export async function normalizeQuestionOptions(
   type: QuestionnaireQuestionType,

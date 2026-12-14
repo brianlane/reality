@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { deferEffectLoad } from "@/lib/react/defer-effect-load";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { getAuthHeaders } from "@/lib/supabase/auth-headers";
@@ -146,9 +147,7 @@ export default function AdminScreeningFlags({
     }
   }, [applicantId]);
 
-  useEffect(() => {
-    loadFlags();
-  }, [loadFlags]);
+  useEffect(() => deferEffectLoad(() => void loadFlags()), [loadFlags]);
 
   const handleCompute = async () => {
     setComputing(true);

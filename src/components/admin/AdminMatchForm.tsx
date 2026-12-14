@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { deferEffectLoad } from "@/lib/react/defer-effect-load";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
@@ -108,14 +109,19 @@ function EventCombobox({
     };
   }, [query, selected]);
 
-  // Sync external clear
-  useEffect(() => {
-    if (!selectedId) {
-      setSelected(null);
-      setQuery("");
-      setResults([]);
-    }
-  }, [selectedId]);
+  // Parent cleared the selection. Deferred so setState is not synchronous
+  // inside the effect (react-hooks/set-state-in-effect).
+  useEffect(
+    () =>
+      deferEffectLoad(() => {
+        if (!selectedId) {
+          setSelected(null);
+          setQuery("");
+          setResults([]);
+        }
+      }),
+    [selectedId],
+  );
 
   function handleSelect(ev: EventOption) {
     setSelected(ev);
@@ -234,8 +240,10 @@ function ApplicantCombobox({
   useEffect(() => {
     if (selected || !query.trim()) {
       if (!query.trim()) {
-        setResults([]);
-        setOpen(false);
+        return deferEffectLoad(() => {
+          setResults([]);
+          setOpen(false);
+        });
       }
       return;
     }
@@ -274,14 +282,19 @@ function ApplicantCombobox({
     };
   }, [query, locationFilter, selected]);
 
-  // Sync external clear (e.g., form reset)
-  useEffect(() => {
-    if (!selectedId) {
-      setSelected(null);
-      setQuery("");
-      setResults([]);
-    }
-  }, [selectedId]);
+  // Parent cleared the selection. Deferred so setState is not synchronous
+  // inside the effect (react-hooks/set-state-in-effect).
+  useEffect(
+    () =>
+      deferEffectLoad(() => {
+        if (!selectedId) {
+          setSelected(null);
+          setQuery("");
+          setResults([]);
+        }
+      }),
+    [selectedId],
+  );
 
   function handleSelect(option: ApplicantOption) {
     setSelected(option);

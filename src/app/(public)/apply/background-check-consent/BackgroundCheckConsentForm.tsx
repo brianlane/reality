@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
@@ -15,6 +16,7 @@ export default function BackgroundCheckConsentForm({
   firstName,
   lastName,
 }: Props) {
+  const router = useRouter();
   const [fullName, setFullName] = useState("");
   const [consentChecked, setConsentChecked] = useState(false);
   const [evergreenChecked, setEvergreenChecked] = useState(false);
@@ -60,7 +62,9 @@ export default function BackgroundCheckConsentForm({
 
       // Redirect after a brief delay to show success
       setTimeout(() => {
-        window.location.href = `/apply/verify-identity?id=${encodeURIComponent(applicationId)}`;
+        router.push(
+          `/apply/verify-identity?id=${encodeURIComponent(applicationId)}`,
+        );
       }, 2000);
     } catch {
       setError("An unexpected error occurred. Please try again.");

@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { deferEffectLoad } from "@/lib/react/defer-effect-load";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import {
@@ -50,9 +51,7 @@ export function AgentConsentPanel() {
     }
   }, []);
 
-  useEffect(() => {
-    void refresh();
-  }, [refresh]);
+  useEffect(() => deferEffectLoad(() => void refresh()), [refresh]);
 
   async function save(next: ConsentState) {
     setSaving(true);

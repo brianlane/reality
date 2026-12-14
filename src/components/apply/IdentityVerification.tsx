@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useCallback, useEffect } from "react";
+import { deferEffectLoad } from "@/lib/react/defer-effect-load";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 
@@ -40,8 +41,7 @@ export default function IdentityVerification({
     if (status !== "IN_PROGRESS" || pollTimedOut) return;
 
     if (pollCount >= 120) {
-      setPollTimedOut(true);
-      return;
+      return deferEffectLoad(() => setPollTimedOut(true));
     }
 
     let cancelled = false;

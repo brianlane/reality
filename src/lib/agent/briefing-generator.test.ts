@@ -160,8 +160,7 @@ function seedStandingShare() {
 
 function promptText(): string {
   const call = vi.mocked(generateObject).mock.calls.at(-1)?.[0] as
-    | { prompt?: string }
-    | undefined;
+    { prompt?: string } | undefined;
   return call?.prompt ?? "";
 }
 

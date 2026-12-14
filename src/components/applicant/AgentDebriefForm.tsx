@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { deferEffectLoad } from "@/lib/react/defer-effect-load";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -50,50 +51,56 @@ export function AgentDebriefForm({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!POST_DATE_OUTCOMES.has(outcome)) {
-      setLoadingSaved(false);
-      return;
-    }
-
     const controller = new AbortController();
-    setLoadingSaved(true);
-    setLoadError(null);
+    const cancelDefer = deferEffectLoad(() => {
+      if (controller.signal.aborted) return;
+      if (!POST_DATE_OUTCOMES.has(outcome)) {
+        setLoadingSaved(false);
+        return;
+      }
 
-    fetch(`/api/applicant/matches/${matchId}/debrief`, {
-      signal: controller.signal,
-    })
-      .then(async (res) => {
-        if (!res.ok) {
-          const data = await res.json().catch(() => null);
-          throw new Error(
-            data?.error?.message ?? "Couldn't load your saved debrief",
+      setLoadingSaved(true);
+      setLoadError(null);
+
+      void fetch(`/api/applicant/matches/${matchId}/debrief`, {
+        signal: controller.signal,
+      })
+        .then(async (res) => {
+          if (!res.ok) {
+            const data = await res.json().catch(() => null);
+            throw new Error(
+              data?.error?.message ?? "Couldn't load your saved debrief",
+            );
+          }
+          return res.json() as Promise<{ debrief?: SavedDebrief | null }>;
+        })
+        .then((json) => {
+          if (controller.signal.aborted) return;
+          const saved = json?.debrief ?? null;
+          const values = formValuesFromSavedDebrief(saved);
+          setRating(values.rating);
+          setFeedback(values.feedback);
+          setDateHappened(values.dateHappened);
+          setWouldSeeAgain(values.wouldSeeAgain);
+          setHasSaved(saved !== null);
+          setLoadingSaved(false);
+        })
+        .catch((err: unknown) => {
+          if (controller.signal.aborted) return;
+          if (err instanceof Error && err.name === "AbortError") return;
+          setLoadError(
+            err instanceof Error
+              ? err.message
+              : "Couldn't load your saved debrief",
           );
-        }
-        return res.json() as Promise<{ debrief?: SavedDebrief | null }>;
-      })
-      .then((json) => {
-        if (controller.signal.aborted) return;
-        const saved = json?.debrief ?? null;
-        const values = formValuesFromSavedDebrief(saved);
-        setRating(values.rating);
-        setFeedback(values.feedback);
-        setDateHappened(values.dateHappened);
-        setWouldSeeAgain(values.wouldSeeAgain);
-        setHasSaved(saved !== null);
-        setLoadingSaved(false);
-      })
-      .catch((err: unknown) => {
-        if (controller.signal.aborted) return;
-        if (err instanceof Error && err.name === "AbortError") return;
-        setLoadError(
-          err instanceof Error
-            ? err.message
-            : "Couldn't load your saved debrief",
-        );
-        setLoadingSaved(false);
-      });
+          setLoadingSaved(false);
+        });
+    });
 
-    return () => controller.abort();
+    return () => {
+      cancelDefer();
+      controller.abort();
+    };
   }, [matchId, outcome, loadAttempt]);
 
   if (!POST_DATE_OUTCOMES.has(outcome)) {

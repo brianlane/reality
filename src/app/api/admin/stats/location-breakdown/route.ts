@@ -4,10 +4,7 @@ import { errorResponse, successResponse } from "@/lib/api-response";
 import { ApplicationStatus } from "@prisma/client";
 
 export type LocationBreakdownType =
-  | "applications"
-  | "users"
-  | "waitlist"
-  | "matches";
+  "applications" | "users" | "waitlist" | "matches";
 
 export async function GET(request: Request) {
   const auth = await getAuthUser();
