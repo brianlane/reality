@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState, useCallback, useMemo } from "react";
+import { deferEffectLoad } from "@/lib/react/defer-effect-load";
 import Link from "next/link";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -355,9 +356,7 @@ export default function AdminEventMatchingPanel({
     }
   }, [eventId]);
 
-  useEffect(() => {
-    loadStats();
-  }, [loadStats]);
+  useEffect(() => deferEffectLoad(() => void loadStats()), [loadStats]);
 
   // ── Shared invite helper ─────────────────────────────────────────────────
   async function sendInvite(applicantIds: string[]): Promise<boolean> {

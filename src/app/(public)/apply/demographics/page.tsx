@@ -57,8 +57,8 @@ export default function DemographicsPage() {
       }
 
       let sessionData:
-        | Awaited<ReturnType<typeof supabase.auth.getSession>>["data"]
-        | null = null;
+        Awaited<ReturnType<typeof supabase.auth.getSession>>["data"] | null =
+        null;
       try {
         const { data } = await supabase.auth.getSession();
         sessionData = data;

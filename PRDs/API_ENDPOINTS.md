@@ -443,9 +443,7 @@ GET /api/admin/applications/:id
     // ... all 80+ fields
     "aboutMe": "I'm a software engineer...",
     "idealPartner": "Someone who...",
-    "responses": {
-      /* full JSON */
-    }
+    "responses": {/* full JSON */}
   },
   "screening": {
     "screeningStatus": "IN_PROGRESS",

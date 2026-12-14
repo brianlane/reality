@@ -49,9 +49,7 @@ export default async function VerifyIdentityPage({ searchParams }: PageProps) {
   // After the PASSED guard above, the status can only be PENDING, IN_PROGRESS,
   // or FAILED. Narrow the type so VerifyIdentityClient's prop type is satisfied.
   const verifyStatus = applicant.idenfyStatus as
-    | "PENDING"
-    | "IN_PROGRESS"
-    | "FAILED";
+    "PENDING" | "IN_PROGRESS" | "FAILED";
 
   return (
     <div className="min-h-screen bg-slate-50 py-12">

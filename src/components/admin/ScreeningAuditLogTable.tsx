@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState, useCallback } from "react";
+import { deferEffectLoad } from "@/lib/react/defer-effect-load";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { getAuthHeaders } from "@/lib/supabase/auth-headers";
@@ -54,9 +55,7 @@ export default function ScreeningAuditLogTable() {
     }
   }, [offset]);
 
-  useEffect(() => {
-    loadLogs();
-  }, [loadLogs]);
+  useEffect(() => deferEffectLoad(() => void loadLogs()), [loadLogs]);
 
   const actionLabel = (action: string) => {
     const labels: Record<string, string> = {
