@@ -32,6 +32,9 @@
     "@fastify/busboy": "3.2.2",
     "@ai-sdk/provider-utils": {
       "undici": "6.29.1"
+    },
+    "prisma": {
+      "mysql2": "3.27.0"
     }
   },
   "scripts": {
